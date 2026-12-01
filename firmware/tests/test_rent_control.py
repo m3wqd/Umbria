@@ -135,6 +135,69 @@ int main(){
 class WroverRentLockTests(RentLockTests):
     sketch = SKETCH.parent.parent / "umbria_rent_esp32_wrover_e" / "umbria_rent_esp32_wrover_e.ino"
 
+    def test_held_card_is_submitted_once_until_removed(self):
+        source = self.sketch.read_text()
+        harness = r'''
+#include <cassert>
+#include <string>
+#include <cstdint>
+using String=std::string;using byte=uint8_t;
+unsigned long now=10000,lastPresencePoll=0,lastCardAt=0,lastReaderInit=0;
+const unsigned long PRESENCE_POLL_MS=150,CARD_COOLDOWN_MS=5000,READER_RETRY_MS=2000;
+const uint8_t ABSENT_SAMPLES=4,MAX_READER_ERRORS=3;
+unsigned long millis(){return now;}
+void delay(unsigned long ms){now+=ms;}
+const int RFID_RST=22,OUTPUT=1,LOW=0,HIGH=1;
+void pinMode(int,int){}
+void digitalWrite(int,int){}
+bool waitingForRemoval=false,lockOpen=false,needsReconciliation=false,rfidReady=true;
+uint8_t absentSamples=0,readerErrors=0;
+String lastUid;
+int requests=0;
+struct Logger{template<typename... T> void println(T...){} template<typename... T> void printf(T...){} } Serial;
+struct MFRC522 {
+    enum StatusCode {STATUS_OK,STATUS_COLLISION,STATUS_TIMEOUT,STATUS_ERROR};
+    enum {VersionReg=1};
+    bool present=true,error=false,selectionFails=false,responsive=true;
+    int initializations=0;
+    byte PCD_ReadRegister(byte){return responsive ? 0x92 : 0xFF;}
+    void PCD_Init(){++initializations;error=false;selectionFails=false;}
+    StatusCode PICC_WakeupA(byte*,byte*){return error ? STATUS_ERROR : (present ? STATUS_OK : STATUS_TIMEOUT);}
+    bool PICC_ReadCardSerial(){return present && !selectionFails;}
+    void PICC_HaltA(){}
+    void PCD_StopCrypto1(){}
+} rfid;
+String readUid(){return "93 94 31 30";}
+void rentByCard(const String& uid){assert(uid=="93 94 31 30");++requests;}
+'''
+        harness += "\n".join(extract(source, "void", n) for n in ["initRfid", "readerError", "scanCard"])
+        harness += r'''
+void poll(int count){for(int i=0;i<count;++i){now+=PRESENCE_POLL_MS;scanCard();}}
+void remove(){rfid.present=false;poll(4);assert(!waitingForRemoval);}
+int main(){
+    scanCard();assert(requests==1 && waitingForRemoval);
+    poll(100);assert(requests==1); // Held card never toggles the rental.
+    rfid.error=true;poll(3);assert(rfid.initializations==1 && waitingForRemoval && requests==1);
+    poll(4);assert(requests==1); // Reader recovery does not bypass held-card latch.
+    remove();rfid.present=true;poll(1);assert(requests==2); // Same UID can be returned.
+    remove();now+=5000;rfid.present=true;lockOpen=true;poll(1);assert(requests==2);
+    lockOpen=false;needsReconciliation=true;poll(1);assert(requests==2);
+    needsReconciliation=false;poll(1);assert(requests==3);
+    rfid.selectionFails=true;poll(3);assert(rfid.initializations==2 && waitingForRemoval && requests==3);
+    remove();rfid.responsive=false;poll(3);assert(!rfidReady && waitingForRemoval);
+    const int before=rfid.initializations;
+    rfid.responsive=true;now+=READER_RETRY_MS;scanCard();assert(rfidReady && rfid.initializations==before+1);
+    assert(waitingForRemoval && requests==3);
+    remove();now+=5000;rfid.present=true;poll(1);assert(requests==4);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            cpp = pathlib.Path(tmp) / "reader_recovery.cpp"
+            binary = pathlib.Path(tmp) / "reader_recovery"
+            cpp.write_text(harness)
+            subprocess.run(["g++", "-std=c++11", str(cpp), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_wrover_gpio_map_avoids_psram_flash_and_boot_strapping_pins(self):
         source = self.sketch.read_text()
         names = ["RFID_SCK", "RFID_MISO", "RFID_MOSI", "RFID_SS", "RFID_RST", "LOCK_PIN", "MP3_RX", "MP3_TX"]

@@ -38,6 +38,8 @@ constexpr unsigned long OPEN_MS = 8000;
 constexpr unsigned long CARD_COOLDOWN_MS = 5000;
 constexpr unsigned long PRESENCE_POLL_MS = 150;
 constexpr uint8_t ABSENT_SAMPLES = 4;
+constexpr uint8_t MAX_READER_ERRORS = 3;
+constexpr unsigned long READER_RETRY_MS = 2000;
 // Server compares UserTag.pass_tag exactly. Default matches "93 94 31 30".
 constexpr bool UID_WITH_SPACES = true;
 
@@ -51,6 +53,8 @@ bool rfidReady = false;
 bool waitingForRemoval = false;
 bool needsReconciliation = false;
 uint8_t absentSamples = 0;
+uint8_t readerErrors = 0;
+unsigned long lastReaderInit = 0;
 String lastUid;
 unsigned long openedAt = 0;
 unsigned long lastPresencePoll = 0;
@@ -174,50 +178,92 @@ String readUid() {
     return uid;
 }
 
-void checkRemoval() {
-    if (!waitingForRemoval || millis() - lastPresencePoll < PRESENCE_POLL_MS) return;
-    lastPresencePoll = millis();
-    byte atqa[2];
-    byte size = sizeof(atqa);
-    const MFRC522::StatusCode status = rfid.PICC_WakeupA(atqa, &size);
-    if (status == MFRC522::STATUS_TIMEOUT) {
-        if (++absentSamples >= ABSENT_SAMPLES) {
-            waitingForRemoval = false;
-            absentSamples = 0;
-            Serial.println("Card removed; reader ready");
-        }
-    } else {
-        // Communication errors are not proof of removal. Re-select and halt
-        // a present card so it can be polled again without posting rent.
-        absentSamples = 0;
-        if (status == MFRC522::STATUS_OK || status == MFRC522::STATUS_COLLISION) {
-            rfid.PICC_ReadCardSerial();
-            rfid.PICC_HaltA();
-            rfid.PCD_StopCrypto1();
-        }
-    }
+void initRfid(bool recovering) {
+    lastReaderInit = millis();
+    rfid.PCD_StopCrypto1();
+    pinMode(RFID_RST, OUTPUT);
+    digitalWrite(RFID_RST, LOW);
+    delay(2);
+    digitalWrite(RFID_RST, HIGH);
+    delay(50);
+    rfid.PCD_Init();
+    delay(10);
+    const byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+    rfidReady = version != 0x00 && version != 0xFF;
+    readerErrors = 0;
+    absentSamples = 0;
+    if (recovering) waitingForRemoval = true;
+    Serial.printf("RFID %s: version=0x%02X ready=%s\n",
+                  recovering ? "RECOVERY" : "INIT", version, rfidReady ? "yes" : "no");
+    if (recovering) Serial.println("Remove card, wait for RFID READY, then tap again");
+}
+
+void readerError(const char* reason) {
+    absentSamples = 0;  // A communication error does not prove card removal.
+    ++readerErrors;
+    Serial.printf("RFID ERROR: %s (%u/%u)\n", reason, readerErrors, MAX_READER_ERRORS);
+    if (readerErrors >= MAX_READER_ERRORS) initRfid(true);
 }
 
 void scanCard() {
-    if (!rfidReady) return;
-    checkRemoval();
-    if (waitingForRemoval || lockOpen || needsReconciliation) return;
-    if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) return;
+    if (!rfidReady) {
+        if (millis() - lastReaderInit >= READER_RETRY_MS) initRfid(true);
+        return;
+    }
+    if (millis() - lastPresencePoll < PRESENCE_POLL_MS) return;
+    lastPresencePoll = millis();
+    const byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
+    if (version == 0x00 || version == 0xFF) {
+        readerError("RC522 not responding on SPI");
+        return;
+    }
+
+    rfid.PCD_StopCrypto1();
+    byte atqa[2];
+    byte size = sizeof(atqa);
+    // WUPA also detects halted cards. Use the same poll for first and later taps.
+    const MFRC522::StatusCode status = rfid.PICC_WakeupA(atqa, &size);
+    if (status == MFRC522::STATUS_TIMEOUT) {
+        readerErrors = 0;
+        if (waitingForRemoval && ++absentSamples >= ABSENT_SAMPLES) {
+            waitingForRemoval = false;
+            absentSamples = 0;
+            Serial.println("RFID READY: card removed; next tap enabled");
+        }
+        return;
+    }
+    if (status != MFRC522::STATUS_OK && status != MFRC522::STATUS_COLLISION) {
+        readerError("card wake-up failed");
+        return;
+    }
+    absentSamples = 0;
+    if (!rfid.PICC_ReadCardSerial()) {
+        readerError("UID selection failed");
+        return;
+    }
+    readerErrors = 0;
     const String uid = readUid();
     rfid.PICC_HaltA();
     rfid.PCD_StopCrypto1();
+    if (waitingForRemoval || lockOpen || needsReconciliation) return;
+
     waitingForRemoval = true;
-    absentSamples = 0;
     if (uid == lastUid && millis() - lastCardAt < CARD_COOLDOWN_MS) {
-        Serial.println("Repeated card ignored: cooldown");
+        Serial.println("RFID COOLDOWN: remove card; tap after 5 seconds");
         return;
     }
     lastUid = uid;
     lastCardAt = millis();
+    Serial.printf("RFID ACCEPTED: %s\n", uid.c_str());
     rentByCard(uid);
 }
 
 void printStatus() {
+    if (!rfidReady) Serial.println("RFID BLOCKED: reader not responding; automatic recovery active");
+    else if (needsReconciliation) Serial.println("RFID BLOCKED: check rental in DB, then send r");
+    else if (lockOpen) Serial.println("RFID WAIT: lock is open; closes automatically after 8 seconds");
+    else if (waitingForRemoval) Serial.println("RFID WAIT: remove card from reader");
+    else Serial.println("RFID READY: waiting for next tap");
     Serial.printf("WiFi=%s RFID=%s DFPlayer=%s lock=%s wait_removal=%s reconcile=%s\n",
                   WiFi.status() == WL_CONNECTED ? "OK" : "OFFLINE",
                   rfidReady ? "OK" : "ERROR", mp3Ready ? "OK" : "OFF",
@@ -231,9 +277,12 @@ void handleSerial() {
         if (command == 'c') setLock(false);
         else if (command == 'r') {
             needsReconciliation = false;
+            initRfid(true);
             Serial.println("Operator cleared uncertainty; remove card and tap again");
+        } else if (command == 'i') {
+            initRfid(true);
         } else if (command == '?') {
-            Serial.println("c=close lock; r=resume after checking DB; ?=status");
+            Serial.println("c=close lock; i=reset RFID; r=resume after checking DB; ?=status");
             printStatus();
         }
     }
@@ -245,10 +294,7 @@ void setup() {
     Serial.begin(115200);
     Serial.println("\nUMBRIA ESP32-WROVER-E RENT | one card reader | lock relay + DFPlayer");
     SPI.begin(RFID_SCK, RFID_MISO, RFID_MOSI, RFID_SS);
-    rfid.PCD_Init();
-    const byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
-    rfidReady = version != 0x00 && version != 0xFF;
-    Serial.printf("RC522 version=0x%02X ready=%s\n", version, rfidReady ? "yes" : "no");
+    initRfid(false);
     if (ENABLE_MP3) {
         mp3Serial.begin(9600, SERIAL_8N1, MP3_RX, MP3_TX);
         mp3Ready = player.begin(mp3Serial);
