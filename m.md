@@ -24,6 +24,7 @@
  * ═══════════════════════════════════════════════════════════
  */
 
+#include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
 #include <ArduinoJson.h>
@@ -51,27 +52,27 @@ const char* DEVICE_TOKEN  = "BMSTU2026";
 // ─── RC522 (RFID) ─────────────────────────────────────────
 //   3.3V → 3V3
 //   GND  → GND
-//   SDA  → D1 (GPIO5)
+//   SDA/SS → D4 (GPIO2)
 //   SCK  → D5 (GPIO14)  ← аппаратный SPI
 //   MOSI → D7 (GPIO13)  ← аппаратный SPI
 //   MISO → D6 (GPIO12)  ← аппаратный SPI
-//   RST  → D2 (GPIO4)
-#define RST_PIN       0    // D2
-#define SS_PIN        2    // D1
+//   RST  → D3 (GPIO0)
+#define RST_PIN       0    // D3
+#define SS_PIN        2    // D4
 
 // ─── DHT11 (температура/влажность) ────────────────────────
 //   VCC  → 3V3
 //   GND  → GND
-//   DATA → D0 (GPIO16)
-#define DHTPIN        4    // D0
+//   DATA → D2 (GPIO4)
+#define DHTPIN        4    // D2
 
 // ─── РЕЛЕ ─────────────────────────────────────────────────
-//   IN1 (ТЭН)   → D6 (GPIO12)
-//   IN2 (Кулер) → D7 (GPIO13)
+//   IN1 (ТЭН)   → D1 (GPIO5)
+//   IN2 (Кулер) → D8 (GPIO15)
 //   VCC         → 5V (от блока питания!)
 //   GND         → GND
-#define RELAY_HEATER  5    // D6 — ТЭН 220В
-#define RELAY_FAN     15   // D7 — Кулер 12В
+#define RELAY_HEATER  5    // D1 — ТЭН 220В
+#define RELAY_FAN     15   // D8 — Кулер 12В
 
 // ╔═══════════════════════════════════════════════════════╗
 // ║              ПАРАМЕТРЫ СУШКИ                          ║
@@ -114,6 +115,19 @@ unsigned long lastStatusSend   = 0;
 unsigned long lastReportedTime = 0;
 String  lastRfidUID = "";
 
+void connectToWiFi();
+void readSensors();
+void checkRFID();
+void startDrying();
+void manageDrying();
+void stopDrying(bool success);
+void interruptDrying();
+void finishDrying();
+bool verifyUmbrella(const String& uid);
+void sendStatus();
+String sendToServer(const String& jsonBody, bool silent, const char* url);
+void handleSerialCommands();
+
 // ═══════════════════════════════════════════════════════════
 //                         SETUP
 // ═══════════════════════════════════════════════════════════
@@ -121,31 +135,31 @@ void setup() {
     Serial.begin(115200);
     delay(100);
 
-    Serial.println("\n\n╔════════════════════════════════════════╗");
-    Serial.println("║   UMBRIA — СТАНЦИЯ СУШКИ ЗОНТОВ v2     ║");
-    Serial.println("║   (автономное управление + RFID)     ║");
-    Serial.println("╚════════════════════════════════════════╝\n");
+    Serial.println("\n\n==========================================");
+    Serial.println("| UMBRIA ESP8266 DRYER v2 |");
+    Serial.println("| Local drying + server RFID check |");
+    Serial.println("==========================================\n");
 
     // Пины реле (изначально ВЫКЛ)
-    pinMode(RELAY_HEATER, OUTPUT);
-    pinMode(RELAY_FAN, OUTPUT);
     digitalWrite(RELAY_HEATER, LOW);
     digitalWrite(RELAY_FAN, LOW);
+    pinMode(RELAY_HEATER, OUTPUT);
+    pinMode(RELAY_FAN, OUTPUT);
 
     // RFID
     SPI.begin();
     mfrc522.PCD_Init();
     byte ver = mfrc522.PCD_ReadRegister(mfrc522.VersionReg);
-    Serial.print("📇 RC522: ");
+    Serial.print("RC522: ");
     if (ver == 0x00 || ver == 0xFF) {
-        Serial.println("НЕ ОБНАРУЖЕН! Проверьте подключение.");
+        Serial.println("NOT FOUND! Check wiring.");
     } else {
         Serial.printf("OK (v0x%02X)\n", ver);
     }
 
     // DHT11
     dht.begin();
-    Serial.println("🌡  DHT11: OK");
+    Serial.println("DHT11: initialized");
 
     // Wi-Fi
     connectToWiFi();
@@ -154,20 +168,11 @@ void setup() {
     delay(1500);
     readSensors();
 
-    // Тест реле — коротко
-    Serial.println("\n🔧 Тест реле (1 сек):");
-    Serial.print("   ТЭН  ... ");
-    digitalWrite(RELAY_HEATER, HIGH); delay(1000); digitalWrite(RELAY_HEATER, LOW);
-    Serial.println("OK");
-    Serial.print("   Кулер ... ");
-    digitalWrite(RELAY_FAN, HIGH); delay(1000); digitalWrite(RELAY_FAN, LOW);
-    Serial.println("OK");
-
-    Serial.println("\n═══════════════════════════════════════════");
-    Serial.println("  ✅ Система готова");
-    Serial.println("     Ожидание: локальная RFID-метка");
-    Serial.println("═══════════════════════════════════════════");
-    Serial.println("  Команды Serial:  s x t h l r ?\n");
+    Serial.println("\n===========================================");
+    Serial.println("System ready");
+    Serial.println("Waiting for RFID tag");
+    Serial.println("===========================================");
+    Serial.println("Serial commands: s x t h l r ?\n");
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -215,7 +220,7 @@ void loop() {
 //                       WI-FI
 // ═══════════════════════════════════════════════════════════
 void connectToWiFi() {
-    Serial.print("📡 Wi-Fi");
+    Serial.print("Wi-Fi");
     WiFi.mode(WIFI_STA);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
@@ -227,10 +232,10 @@ void connectToWiFi() {
     }
 
     if (WiFi.status() == WL_CONNECTED) {
-        Serial.print(" ✅ IP: ");
+        Serial.print(" IP: ");
         Serial.println(WiFi.localIP());
     } else {
-        Serial.println(" ❌ не удалось подключиться");
+        Serial.println(" connection failed");
     }
 }
 
@@ -251,7 +256,7 @@ void readSensors() {
     if (isDrying) {
         // (в процессе сушки печатается из manageDrying)
     } else {
-        Serial.printf("💤 %lus | T=%.1f°C | H=%.1f%%\n",
+        Serial.printf("IDLE %lus | T=%.1f C | H=%.1f%%\n",
                       millis() / 1000, temp, humidity);
     }
 }
@@ -278,24 +283,24 @@ void checkRFID() {
     umbrellaVerified = false;
     currentUmbrellaID = "";
     if (!verifyUmbrella(uid)) {
-        Serial.println("RFID не подтверждён сервером — запуск запрещён");
+        Serial.println("RFID not verified by server; start blocked");
         return;
     }
     currentUmbrellaID = uid;
     umbrellaVerified = true;
     lastRfidUID = uid;
-    Serial.print("RFID найден в БД: ");
+    Serial.print("RFID found in database: ");
     Serial.println(uid);
 
     if (!sensorValid) {
-        Serial.println("Ошибка датчика — запуск запрещён");
+        Serial.println("Sensor error; start blocked");
     } else if (humidity > HUMIDITY_WET) {
-        Serial.println("💧 Зонт мокрый → запуск сушки");
+        Serial.println("Umbrella wet; starting drying");
         startDrying();
     } else if (humidity < HUMIDITY_DRY) {
-        Serial.println("✅ Зонт уже сухой — сушка не нужна");
+        Serial.println("Umbrella already dry; drying not needed");
     } else {
-        Serial.println("📊 Влажность в норме — сушка не нужна");
+        Serial.println("Humidity normal; drying not needed");
     }
 
     sendStatus();
@@ -315,9 +320,9 @@ void startDrying() {
     digitalWrite(RELAY_HEATER, temp < MAX_TEMP ? HIGH : LOW);
     digitalWrite(RELAY_FAN, HIGH);
 
-    Serial.println("\n🔥🔥🔥 СУШКА ЗАПУЩЕНА 🔥🔥🔥");
-    Serial.println("   ⚡ ТЭН    — ВКЛ");
-    Serial.println("   💨 Кулер  — ВКЛ\n");
+    Serial.println("\nDRYING STARTED");
+    Serial.println("Heater: controlled locally");
+    Serial.println("Fan: ON\n");
 
     sendStatus();
 }
@@ -336,30 +341,30 @@ void manageDrying() {
     // Защита от перегрева
     if (temp >= MAX_TEMP) {
         if (digitalRead(RELAY_HEATER) == HIGH) {
-            Serial.println("⚠  ПЕРЕГРЕВ — отключение ТЭНа");
+            Serial.println("Temperature limit reached; heater OFF");
             digitalWrite(RELAY_HEATER, LOW);
         }
     } else if (temp <= MAX_TEMP - 3 &&
                digitalRead(RELAY_HEATER) == LOW &&
                humidity > HUMIDITY_DRY) {
-        Serial.println("✅ Температура норм — включение ТЭНа");
+        Serial.println("Temperature normal; heater ON");
         digitalWrite(RELAY_HEATER, HIGH);
     }
 
     // Зонт высох
     if (humidity <= HUMIDITY_DRY && dryingTime > 10) {
-        Serial.println("\n═══════════════════════════════════════════");
-        Serial.printf("✅ ЗОНТ ВЫСОХ за %lu сек\n", dryingTime);
-        Serial.println("═══════════════════════════════════════════");
+        Serial.println("\n===========================================");
+        Serial.printf("Umbrella dry after %lu s\n", dryingTime);
+        Serial.println("===========================================");
         stopDrying(true);
         return;
     }
 
     // Таймаут
     if (dryingTime > DRYING_TIMEOUT / 1000) {
-        Serial.println("\n═══════════════════════════════════════════");
-        Serial.println("⏰ ТАЙМАУТ сушки");
-        Serial.println("═══════════════════════════════════════════");
+        Serial.println("\n===========================================");
+        Serial.println("Drying timeout");
+        Serial.println("===========================================");
         stopDrying(false);
         return;
     }
@@ -367,9 +372,9 @@ void manageDrying() {
     // Лог каждые 10 сек
     if (dryingTime % 10 == 0 && dryingTime > 0 && dryingTime != lastReportedTime) {
         lastReportedTime = dryingTime;
-        Serial.printf("⏱  %lus | T=%.1f°C | H=%.1f%% | ТЭН=%s\n",
+        Serial.printf("DRYING %lus | T=%.1f C | H=%.1f%% | heater=%s\n",
                       dryingTime, temp, humidity,
-                      digitalRead(RELAY_HEATER) ? "ВКЛ" : "ВЫКЛ");
+                      digitalRead(RELAY_HEATER) ? "ON" : "OFF");
     }
 }
 
@@ -384,7 +389,7 @@ void stopDrying(bool success) {
         coolingStartTime = millis();
         sendStatus();
     } else {
-        finishDrying();
+        interruptDrying();
     }
 }
 
@@ -453,7 +458,7 @@ void sendStatus() {
 // ═══════════════════════════════════════════════════════════
 String sendToServer(const String& jsonBody, bool silent, const char* url) {
     if (WiFi.status() != WL_CONNECTED) {
-        if (!silent) Serial.println("❌ Нет Wi-Fi");
+        if (!silent) Serial.println("No Wi-Fi");
         return "";
     }
 
@@ -461,7 +466,7 @@ String sendToServer(const String& jsonBody, bool silent, const char* url) {
     http.setTimeout(3000);
 
     if (!http.begin(wifiClient, url)) {
-        if (!silent) Serial.println("❌ http.begin fail");
+        if (!silent) Serial.println("http.begin failed");
         return "";
     }
 
@@ -474,11 +479,11 @@ String sendToServer(const String& jsonBody, bool silent, const char* url) {
     if (code >= 200 && code < 300) {
         response = http.getString();
         if (!silent) {
-            Serial.printf("📡 HTTP %d ← %s\n", code, response.c_str());
+            Serial.printf("HTTP %d response: %s\n", code, response.c_str());
         }
     } else {
         if (!silent) {
-            Serial.printf("❌ HTTP err: %s\n", http.errorToString(code).c_str());
+            Serial.printf("HTTP error: %s\n", http.errorToString(code).c_str());
         }
     }
 
@@ -494,58 +499,58 @@ void handleSerialCommands() {
 
     switch (cmd) {
         case 's':
-            Serial.println("\n🔧 РУЧНОЙ СТАРТ");
+            Serial.println("\nMANUAL START");
             if (!isDrying && umbrellaVerified) {
                 startDrying();
             } else {
-                Serial.println("   Сначала приложите зарегистрированную RFID-метку; сушка должна быть неактивна");
+                Serial.println("Scan a registered RFID tag first; dryer must be idle");
             }
             break;
 
         case 'x':
-            Serial.println("\n🔧 РУЧНАЯ ОСТАНОВКА");
+            Serial.println("\nMANUAL STOP");
             if (isDrying) {
                 interruptDrying();
             } else {
-                Serial.println("   Сушка не активна");
+                Serial.println("Dryer is idle");
             }
             break;
 
         case 't':
-            Serial.println("\n🔧 ТЕСТ РЕЛЕ (3 сек каждое):");
-            Serial.print("   ТЭН... ");
+            Serial.println("\nRELAY TEST (3 s each):");
+            Serial.print("Heater... ");
             digitalWrite(RELAY_HEATER, HIGH); delay(3000); digitalWrite(RELAY_HEATER, LOW);
-            Serial.println("ВЫКЛ");
-            Serial.print("   Кулер... ");
+            Serial.println("OFF");
+            Serial.print("Fan... ");
             digitalWrite(RELAY_FAN, HIGH); delay(3000); digitalWrite(RELAY_FAN, LOW);
-            Serial.println("ВЫКЛ");
+            Serial.println("OFF");
             break;
 
         case 'h':
             humidity = 80.0;
-            Serial.println("\n🔧 Имитация H=80% (мокро)");
+            Serial.println("\nSimulate H=80% (wet)");
             break;
 
         case 'l':
             humidity = 30.0;
-            Serial.println("\n🔧 Имитация H=30% (сухо)");
+            Serial.println("\nSimulate H=30% (dry)");
             break;
 
         case 'r':
             lastRfidUID = "";
-            Serial.println("\n🔧 Сброс RFID UID");
+            Serial.println("\nRFID UID reset");
             break;
 
         case '?':
-            Serial.println("\n═══════════════════════════════════════");
-            Serial.println("  s  — ручной старт сушки");
-            Serial.println("  x  — ручная остановка");
-            Serial.println("  t  — тест реле");
-            Serial.println("  h  — имитация влажности 80%");
-            Serial.println("  l  — имитация влажности 30%");
-            Serial.println("  r  — сброс UID");
-            Serial.println("  ?  — эта справка");
-            Serial.println("═══════════════════════════════════════\n");
+            Serial.println("\n=======================================");
+            Serial.println("s - manual start");
+            Serial.println("x - manual stop");
+            Serial.println("t - relay test");
+            Serial.println("h - simulate 80% humidity");
+            Serial.println("l - simulate 30% humidity");
+            Serial.println("r - reset UID");
+            Serial.println("? - help");
+            Serial.println("=======================================\n");
             break;
     }
 }
