@@ -12,9 +12,9 @@
 #include <DHT.h>
 
 // Fill these in before uploading. Use your actual Django server address.
-const char* WIFI_SSID = "YOUR_WIFI";
-const char* WIFI_PASSWORD = "YOUR_PASSWORD";
-const char* SERVER_URL = "http://193.233.217.190";
+const char* WIFI_SSID = "mewqd";
+const char* WIFI_PASSWORD = "tesper12";
+const char* SERVER_URL = "http://83.141.95.60:8000";
 const char* DEVICE_TOKEN = "BMSTU2026";
 
 // NodeMCU / Wemos D1 mini. These are GPIO numbers, not D-label numbers.
@@ -43,7 +43,7 @@ DHT dht(DHT_PIN, DHT11);
 WiFiClient wifiClient;
 String umbrellaUid;
 String lastScannedUid;
-bool armed = false;
+bool stopLatched = false;
 bool sensorValid = false;
 bool hasSample = false;
 bool heaterOn = false;
@@ -79,10 +79,21 @@ void relays(bool heater, bool fan) {
     setRelay(FAN_PIN, fan, fanOn, "FAN");
 }
 
+const char* controlReason() {
+    if (stopLatched) return "STOP_LATCHED: send s to resume";
+    if (!sensorValid) return "WAIT: valid DHT sample required";
+    if (temperature > TEMP_LIMIT) return "WAIT: temperature above 45 C";
+    if (mode == Mode::Cooling) return "COOLING: fan only";
+    if (mode == Mode::Drying) return "RUNNING: humidity above 45%";
+    if (humidity <= HUMIDITY_LIMIT) return "WAIT: humidity must be above 45%";
+    return "READY: automatic start";
+}
+
 void printStatus() {
-    Serial.printf("[%lu ms] mode=%s T=%.1f C H=%.1f%% sensor=%s armed=%s WiFi=%s\n",
+    Serial.printf("CONTROL: %s\n", controlReason());
+    Serial.printf("[%lu ms] mode=%s T=%.1f C H=%.1f%% sensor=%s stop_latched=%s WiFi=%s\n",
                   millis(), modeName(), temperature, humidity,
-                  sensorValid ? "OK" : "ERROR", armed ? "yes" : "no",
+                  sensorValid ? "OK" : "ERROR", stopLatched ? "yes" : "no",
                   WiFi.status() == WL_CONNECTED ? "OK" : "OFFLINE");
     Serial.printf("  HEATER=%s GPIO%u=%s | FAN=%s GPIO%u=%s | UID=%s\n",
                   heaterOn ? "ON" : "OFF", HEATER_PIN,
@@ -95,7 +106,7 @@ void stopCycle(bool finished, const char* reason) {
     // Outputs are switched OFF before any network operation.
     relays(false, false);
     mode = Mode::Idle;
-    armed = false;
+    stopLatched = !finished;
     eventName = finished ? "finished" : "stopped";
     telemetryDirty = true;
     // Keep UID for subsequent telemetry and keep duplicate-scan protection.
@@ -147,14 +158,13 @@ void controlDryer() {
         }
     } else {
         relays(false, false);
-        if (armed && sensorValid && humidity > HUMIDITY_LIMIT && temperature <= TEMP_LIMIT) {
-            armed = false;
+        if (!stopLatched && sensorValid && humidity > HUMIDITY_LIMIT && temperature <= TEMP_LIMIT) {
             mode = Mode::Drying;
             cycleStarted = millis();
             eventName = "start";
             relays(true, true);
             telemetryDirty = true;
-            Serial.println("START: RFID verified, humidity ABOVE 45%, temperature <= 45 C");
+            Serial.println("START: humidity ABOVE 45%, temperature <= 45 C (RFID not required)");
             printStatus();
         }
     }
@@ -216,32 +226,21 @@ void sendTelemetry() {
     }
 }
 
-void armUid(const String& uid) {
-    armed = false;
+void registerUid(const String& uid) {
     Serial.printf("RFID CHECK: %s\n", uid.c_str());
     if (!verifyUid(uid)) {
-        Serial.println("RFID REJECTED or server offline; relays remain OFF");
+        Serial.println("RFID REJECTED or server offline; drying control is unchanged");
         return;
     }
     umbrellaUid = uid;
     lastScannedUid = uid;
-    eventName = "status";
-    Serial.println("RFID VERIFIED; checking pending stop before arming");
-    // A pending operator request must be handled before starting a new cycle.
-    armed = true;
     telemetryDirty = true;
-    sendTelemetry();
-    if (telemetryDirty) {
-        armed = false;
-        Serial.println("Start blocked: telemetry not accepted or stop pending; scan again using r");
-    }
-    // Refresh sensor after the HTTP requests, before deciding whether to heat.
-    if (millis() - lastSensor >= SENSOR_MS) readSensor();
+    Serial.println("RFID VERIFIED: sensor data linked to this umbrella");
     printStatus();
 }
 
 void scanRfid() {
-    if (mode != Mode::Idle || !rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) return;
+    if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) return;
     String uid;
     for (byte i = 0; i < rfid.uid.size; ++i) {
         if (rfid.uid.uidByte[i] < 0x10) uid += '0';
@@ -250,7 +249,7 @@ void scanRfid() {
     uid.toUpperCase();
     rfid.PICC_HaltA();
     rfid.PCD_StopCrypto1();
-    if (uid != lastScannedUid) armUid(uid);
+    if (uid != lastScannedUid) registerUid(uid);
 }
 
 void handleSerial() {
@@ -259,13 +258,13 @@ void handleSerial() {
         if (command == 'x') {
             stopCycle(false, "local Serial stop");
         } else if (command == 'r' && mode == Mode::Idle) {
-            armed = false;
             lastScannedUid = "";
             Serial.println("RFID rescan enabled");
-        } else if (command == 's' && mode == Mode::Idle && umbrellaUid.length()) {
-            armUid(umbrellaUid);
+        } else if (command == 's' && mode == Mode::Idle) {
+            stopLatched = false;
+            Serial.println("Stop latch cleared; automatic humidity control enabled");
         } else if (command == '?') {
-            Serial.println("x=stop, r=allow RFID rescan, s=recheck last UID and arm, ?=status");
+            Serial.println("x=stop, s=resume automatic drying, r=allow RFID rescan, ?=status");
             printStatus();
         }
     }
@@ -294,6 +293,7 @@ void loop() {
     if (millis() - lastSensor >= SENSOR_MS) readSensor();
     controlDryer();
     scanRfid();
+    if (millis() - lastSensor >= SENSOR_MS) readSensor();
     controlDryer();
     if (hasSample && millis() - lastTelemetryAttempt >=
         (telemetryDirty ? RETRY_MS : TELEMETRY_MS)) {

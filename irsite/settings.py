@@ -11,7 +11,7 @@ ALLOWED_HOSTS = [
 ]
 
 # Для продакшна лучше через переменную окружения
-SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-secret-key-change-me")
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "BMSTU2026")
 
 # CSRF для HTTPS (если будет)
 CSRF_TRUSTED_ORIGINS = [
