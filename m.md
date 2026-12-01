@@ -36,12 +36,12 @@
 // ╚═══════════════════════════════════════════════════════╝
 
 // ─── Wi-Fi ────────────────────────────────────────────────
-const char* WIFI_SSID     = "ваш_WiFi_SSID";
-const char* WIFI_PASSWORD = "ваш_пароль";
+const char* WIFI_SSID     = "mewqd";
+const char* WIFI_PASSWORD = "tesper12";
 
 // ─── Сервер Django ────────────────────────────────────────
-const char* DRYER_URL     = "http://193.233.217.190/api/dryer/";
-const char* RFID_CHECK_URL = "http://193.233.217.190/api/dryer/check/";
+const char* DRYER_URL     = "http://83.141.95.60:8000/api/dryer/";
+const char* RFID_CHECK_URL = "http://83.141.95.60:8000/api/dryer/check/";
 const char* DEVICE_TOKEN  = "BMSTU2026";
 
 // ╔═══════════════════════════════════════════════════════╗
