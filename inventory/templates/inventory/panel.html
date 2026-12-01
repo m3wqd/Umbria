@@ -556,8 +556,6 @@
                                     <td>
                                         {% if o.is_drying %}
                                             <span class="tag tag-dry">сушится</span>
-                                        {% elif o.needs_drying %}
-                                            <span class="tag tag-dry">очередь</span>
                                         {% elif o.cell %}
                                             <span class="tag tag-ok">на месте</span>
                                         {% else %}
@@ -585,7 +583,7 @@
         }
 
         function tagClass(code) {
-            if (code === "drying" || code === "queue") return "tag-dry";
+            if (code === "drying") return "tag-dry";
             if (code === "out") return "tag-out";
             return "tag-ok";
         }
@@ -601,7 +599,11 @@
                 const title = box.querySelector(".dryer-title");
                 const meta = box.querySelector(".dryer-meta");
 
-                if (d.active) {
+                if (!d.online) {
+                    box.classList.remove("is-active");
+                    title.textContent = "Нет связи с Arduino";
+                    meta.textContent = d.updated ? "Последние данные: " + d.updated : "Данные ещё не получены";
+                } else if (d.active) {
                     box.classList.add("is-active");
                     let name = "Работает";
                     if (d.umbrella && d.umbrella.uid) {
@@ -616,7 +618,7 @@
                 } else {
                     box.classList.remove("is-active");
                     title.textContent = "Ожидание";
-                    meta.textContent = "сушилка свободна";
+                    meta.textContent = d.temp != null ? d.temp + " °C" : "сушилка свободна";
                 }
             } catch (e) { console.error("dryer:", e); }
         }
@@ -660,9 +662,7 @@
                     const cls = tagClass(o.status_code);
                     const humidity = (o.humidity == null) ? "—" : (o.humidity + "%");
                     const temp = (o.temp == null) ? "—" : (o.temp + " °C");
-                    const doneBtn = (o.status_code === "drying" || o.status_code === "queue")
-                        ? `<button type="button" class="btn-done" onclick="finishDrying('${esc(o.irf_tag)}')">Готово</button>`
-                        : "";
+
 
                     return `
                         <tr>
@@ -670,25 +670,13 @@
                             <td>${esc(o.name) || "—"}</td>
                             <td>${esc(o.cell) || "—"}</td>
                             <td>${esc(o.home_cell) || "—"}</td>
-                            <td><span class="tag ${cls}">${esc(o.status_label)}</span>${doneBtn}</td>
+                            <td><span class="tag ${cls}">${esc(o.status_label)}</span></td>
                             <td>${humidity}</td>
                             <td>${temp}</td>
                         </tr>
                     `;
                 }).join("");
             } catch (e) { console.error("objects:", e); }
-        }
-
-        async function finishDrying(uid) {
-            if (!confirm("Завершить сушку зонта " + uid + "?")) return;
-            try {
-                await fetch("/api/dryer/done/", {
-                    method: "POST",
-                    headers: {"Content-Type": "application/json"},
-                    body: JSON.stringify({uid: uid}),
-                });
-                updateObjects();
-            } catch (e) { alert("Ошибка: " + e); }
         }
 
         updateDryer();

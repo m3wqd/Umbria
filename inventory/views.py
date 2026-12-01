@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.db import transaction
-from django.db.models import Q
 from django.db.models import Exists, OuterRef
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
@@ -43,7 +43,6 @@ def _available_umbrellas_qs():
         TrackedObject.objects.filter(
             cell__isnull=False,
             is_drying=False,
-            needs_drying=False,
         )
         .annotate(has_open=Exists(open_h))
         .filter(has_open=False)
@@ -256,10 +255,9 @@ def _do_return(user: UserTag, umbrella: TrackedObject) -> JsonResponse:
 
     active.returned_at = timezone.now()
     active.save(update_fields=["returned_at"])
-    umbrella.needs_drying = True
     if umbrella.home_cell_id:
         umbrella.cell = umbrella.home_cell
-    umbrella.save(update_fields=["cell", "needs_drying"])
+    umbrella.save(update_fields=["cell"])
 
     print(f"  ✅ ВОЗВРАТ {umbrella.irf_tag}")
     return _api_json({
@@ -267,7 +265,7 @@ def _do_return(user: UserTag, umbrella: TrackedObject) -> JsonResponse:
         "open_door": True,
         "umbrella": umbrella.irf_tag,
         "user": str(user),
-        "message": "Возврат принят, зонт на сушку",
+        "message": "Возврат принят",
     })
 
 
@@ -374,10 +372,9 @@ def api_rent(request: HttpRequest) -> JsonResponse:
             active.returned_at = timezone.now()
             active.save(update_fields=["returned_at"])
 
-            umbrella.needs_drying = True
             if umbrella.home_cell_id:
                 umbrella.cell = umbrella.home_cell
-            umbrella.save(update_fields=["cell", "needs_drying"])
+            umbrella.save(update_fields=["cell"])
 
             print(f"  ✅ ВОЗВРАТ {umbrella.irf_tag} → закрыт в БД")
 
@@ -494,11 +491,8 @@ def home(request: HttpRequest) -> HttpResponse:
     available = TrackedObject.objects.filter(
         cell__isnull=False,
         is_drying=False,
-        needs_drying=False,
     ).count()
-    drying = TrackedObject.objects.filter(
-        Q(is_drying=True) | Q(needs_drying=True)
-    ).count()
+    drying = TrackedObject.objects.filter(is_drying=True).count()
     stations = Cell.objects.count()
     return render(request, "inventory/home.html", {
         "total": total,
@@ -586,10 +580,9 @@ def panel(request: HttpRequest) -> HttpResponse:
                 elif obj.home_cell_id:
                     obj.cell = obj.home_cell
 
-                obj.needs_drying = True
-                obj.save(update_fields=["cell", "needs_drying"])
+                obj.save(update_fields=["cell"])
 
-            messages.success(request, "Зонт возвращён и отправлен на сушку.")
+            messages.success(request, "Зонт возвращён.")
             return redirect("inventory:panel")
 
         messages.error(request, "Неизвестное действие.")
@@ -645,8 +638,6 @@ def api_objects(request: HttpRequest) -> JsonResponse:
     for o in objects:
         if o.is_drying:
             status_code, status_label = "drying", "сушится"
-        elif o.needs_drying:
-            status_code, status_label = "queue", "в очереди"
         elif o.cell_id:
             status_code, status_label = "ok", "на месте"
         else:
@@ -670,254 +661,120 @@ def api_objects(request: HttpRequest) -> JsonResponse:
 # =====================================================================
 
 @csrf_exempt
-def api_dryer_ping(request: HttpRequest, path: str = "") -> JsonResponse:
-    HUMIDITY_WET = 80.0
-    HUMIDITY_DRY = 40.0
+@require_POST
+def api_dryer_check(request: HttpRequest) -> JsonResponse:
+    """Проверяет RFID по БД перед локальным запуском сушки на Arduino."""
+    expected_token = getattr(settings, "ARDUINO_TOKEN", None)
+    if expected_token and request.headers.get("X-Device-Token") != expected_token:
+        return JsonResponse({"ok": False, "message": "unauthorized"}, status=401)
 
-    status = DryerStatus.get()
-
-    raw = ""
     try:
-        raw = request.body.decode("utf-8", errors="replace")[:500]
-    except Exception:
-        pass
+        data = json.loads(request.body.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError
+        uid = data.get("uid")
+        if not isinstance(uid, str) or not uid.strip():
+            raise ValueError
+    except (ValueError, UnicodeDecodeError):
+        return JsonResponse({"ok": False, "message": "uid required"}, status=400)
 
-    humidity, temp, uid, event = None, None, "", ""
-    parsed = False
+    obj = _get_umbrella_by_tag(uid)
+    if obj is None:
+        return JsonResponse({"ok": False, "registered": False}, status=404)
+    return JsonResponse({"ok": True, "registered": True, "uid": obj.irf_tag})
+
+
+@csrf_exempt
+@require_POST
+def api_dryer_ping(request: HttpRequest) -> JsonResponse:
+    """Принимает телеметрию. Циклом сушки и реле управляет Arduino."""
+    expected_token = getattr(settings, "ARDUINO_TOKEN", None)
+    if expected_token and request.headers.get("X-Device-Token") != expected_token:
+        return JsonResponse({"ok": False, "message": "unauthorized"}, status=401)
+
     try:
-        data = json.loads(raw) if raw else {}
-        if isinstance(data, dict):
-            parsed = True
-            if "humidity" in data:
-                try: humidity = float(data["humidity"])
-                except (ValueError, TypeError): pass
-            if "temp" in data:
-                try: temp = float(data["temp"])
-                except (ValueError, TypeError): pass
-            uid   = (data.get("uid") or "").strip()
-            event = (data.get("event") or "").strip().lower()
-    except Exception:
-        parsed = False
+        data = json.loads(request.body.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError
+        # Не преобразуем строки через bool(): bool("false") == True.
+        is_drying = data.get("is_drying")
+        if type(is_drying) is not bool:
+            raise ValueError("is_drying must be a boolean")
+        temp = data.get("temp")
+        if isinstance(temp, bool) or not isinstance(temp, (int, float)):
+            raise ValueError("temp must be a finite number")
+        temp = float(temp)
+        if not math.isfinite(temp):
+            raise ValueError("temp must be a finite number")
+        humidity = data.get("humidity")
+        if humidity is not None:
+            if isinstance(humidity, bool) or not isinstance(humidity, (int, float)):
+                raise ValueError("humidity must be a finite number")
+            humidity = float(humidity)
+            if not math.isfinite(humidity) or not 0 <= humidity <= 100:
+                raise ValueError("humidity must be between 0 and 100")
+        uid = data.get("uid", "")
+        if not isinstance(uid, str):
+            raise ValueError("uid must be a string")
+        uid = uid.strip()
+    except (ValueError, UnicodeDecodeError, OverflowError) as exc:
+        return JsonResponse({"ok": False, "message": str(exc) or "invalid json"}, status=400)
 
-    if not parsed:
-        m_h = re.search(r"humidity[=:]\s*([\d.]+)", raw)
-        m_t = re.search(r"temp[=:]\s*([\d.]+)", raw)
-        m_u = re.search(r"uid[=:]\s*([A-Fa-f0-9 :]+)", raw)
-        m_e = re.search(r"event[=:]\s*(\w+)", raw)
-        if m_h:
-            try: humidity = float(m_h.group(1))
-            except ValueError: pass
-        if m_t:
-            try: temp = float(m_t.group(1))
-            except ValueError: pass
-        if m_u: uid   = m_u.group(1).strip()
-        if m_e: event = m_e.group(1).strip().lower()
+    with transaction.atomic():
+        obj = _get_umbrella_by_tag(uid) if uid else None
+        if uid and obj is None:
+            return JsonResponse({"ok": False, "message": "umbrella not found"}, status=404)
 
-    print("\n" + "═" * 60)
-    print(f"DRYER PING  /{path}")
-    print(f"raw     = {raw[:200]}")
-    print(f"uid     = {uid!r}")
-    print(f"H       = {humidity}")
-    print(f"T       = {temp}")
-    print(f"event   = {event!r}")
-    print("─" * 60)
-
-    if humidity is not None: status.last_humidity = humidity
-    if temp     is not None: status.last_temp     = temp
-
-    if not uid:
-        if event == "finished":
-            cnt = TrackedObject.objects.filter(is_drying=True).update(
-                is_drying=False, last_dried_at=timezone.now()
-            )
-            status.is_active = False
-            print(f"СТАДИЯ: ЗАВЕРШЕНО (без UID) — снято {cnt} зонтов")
-        elif event in ("failed", "idle", "stop"):
-            status.is_active = False
-            print(f"СТАДИЯ: СТОП ({event})")
-        else:
-            status.is_active = True
-            print(f"СТАДИЯ: ПИНГ (без UID)")
-        status.last_raw = f"uid= H={humidity} T={temp} ev={event}"
+        status, _ = DryerStatus.objects.get_or_create(pk=1)
+        status = DryerStatus.objects.select_for_update().get(pk=status.pk)
+        status.is_active = is_drying
+        status.last_temp = temp
+        if humidity is not None:
+            status.last_humidity = humidity
+        status.last_raw = request.body.decode("utf-8")[:500]
         status.save()
-        print("═" * 60)
-        # Нет зонта → реле выключены
-        return JsonResponse({
-            "ok": True,
-            "message": "ping",
-            "event": event,
-            "heater": False,
-            "fan": False,
-        })
 
-    try:
-        obj = TrackedObject.objects.get(irf_tag=uid)
-    except TrackedObject.DoesNotExist:
-        print(f"зонт {uid!r} НЕ найден в БД")
-        status.is_active = True
-        status.last_raw  = f"uid={uid}(unknown) H={humidity} T={temp} ev={event}"
-        status.save()
-        print("═" * 60)
-        return JsonResponse(
-            {"ok": False, "message": "umbrella not found", "heater": False, "fan": False},
-            status=404,
-        )
+        # Модель описывает одну сушилку. Без UID обновляем только уже
+        # известный сушащийся зонт, а не все зонты на станции.
+        objects = TrackedObject.objects.select_for_update().filter(is_drying=True)
+        for umbrella in objects:
+            if obj is None or umbrella.pk != obj.pk:
+                umbrella.is_drying = False if obj else is_drying
+                umbrella.needs_drying = False
+                umbrella.last_temp = temp
+                if humidity is not None:
+                    umbrella.last_humidity = humidity
+                if not is_drying:
+                    umbrella.last_dried_at = timezone.now()
+                umbrella.save()
+        if obj:
+            was_drying = obj.is_drying
+            obj.is_drying = is_drying
+            obj.needs_drying = False
+            obj.last_temp = temp
+            if humidity is not None:
+                obj.last_humidity = humidity
+            if was_drying and not is_drying:
+                obj.last_dried_at = timezone.now()
+            obj.save()
 
-    if humidity is not None: obj.last_humidity = humidity
-    if temp     is not None: obj.last_temp     = temp
+    return JsonResponse({"ok": True})
 
-    if event == "finished":
-        obj.is_drying     = False
-        obj.needs_drying  = False
-        obj.last_dried_at = timezone.now()
-        status.is_active  = False
-        print(f"   📍 СТАДИЯ: ✅ ЗАВЕРШЕНО (event=finished, H={humidity})")
-
-    elif event == "failed":
-        obj.is_drying    = False
-        status.is_active = False
-        print(f"   📍 СТАДИЯ: ❌ СБОЙ")
-
-    elif event == "start":
-        obj.is_drying    = True
-        obj.needs_drying = True
-        status.is_active = True
-        print(f"   📍 СТАДИЯ: ▶ СТАРТ (H={humidity})")
-
-    else:
-        if humidity is None:
-            obj.is_drying    = True
-            obj.needs_drying = True
-            status.is_active = True
-            print(f"   СТАДИЯ: вставлен зонт (H неизвестна)")
-        elif humidity > HUMIDITY_WET:
-            obj.is_drying    = True
-            obj.needs_drying = True
-            status.is_active = True
-            print(f"   СТАДИЯ: СУШИТСЯ (H={humidity} > {HUMIDITY_WET})")
-        elif humidity < HUMIDITY_DRY:
-            obj.is_drying     = False
-            obj.needs_drying  = False
-            obj.last_dried_at = timezone.now()
-            status.is_active  = False
-            print(f"   СТАДИЯ: ВЫСОХ (H={humidity} < {HUMIDITY_DRY})")
-        else:
-            obj.is_drying    = True
-            obj.needs_drying = True
-            status.is_active = True
-            print(f"   📍 СТАДИЯ: в процессе (H={humidity})")
-
-    obj.save(update_fields=[
-        "is_drying", "needs_drying",
-        "last_humidity", "last_temp", "last_dried_at",
-    ])
-    status.last_raw = f"uid={uid} H={humidity} T={temp} ev={event}"
-    status.save()
-
-    print(f"   💾 saved: is_drying={obj.is_drying} needs_drying={obj.needs_drying}")
-
-    # 🎯 РЕШАЕМ, ЧТО СКАЗАТЬ РЕЛЕ СУШИЛКИ
-    # Порог сушки: влажность > 40% → греем и кулер.
-    # Защита: температура >= 90°C → ТЭН выключаем, кулер оставляем.
-    HUMIDITY_DRY_MAX = 40.0
-    TEMP_MAX         = 90.0
-
-    heater_on = False
-    fan_on    = False
-
-    if event in ("finished", "failed"):
-        # Сушка завершена/сбой → всё выключить
-        heater_on = False
-        fan_on    = False
-    else:
-        too_hot = (temp is not None and temp >= TEMP_MAX)
-
-        if too_hot:
-            # Перегрев: ТЭН OFF, кулер ON (остужаем)
-            heater_on = False
-            fan_on    = True
-            print(f"   ⚠ ПЕРЕГРЕВ T={temp} >= {TEMP_MAX} → ТЭН OFF, кулер ON")
-        elif humidity is not None:
-            if humidity > HUMIDITY_DRY_MAX:
-                # Влажно → сушим
-                heater_on = True
-                fan_on    = True
-            else:
-                # Сухо → всё выключить
-                heater_on = False
-                fan_on    = False
-        else:
-            # Нет данных о влажности и не перегрев:
-            # не греем вслепую, но кулер крутим, пока зонт в сушилке
-            heater_on = False
-            fan_on    = bool(obj.is_drying)
-
-    print(f"   🎛  команда реле: heater={heater_on} fan={fan_on}")
-    print("═" * 60)
-
-    return JsonResponse({
-        "ok":       True,
-        "umbrella": uid,
-        "event":    event,
-        "humidity": humidity,
-        "temp":     temp,
-        "heater":   heater_on,
-        "fan":      fan_on,
-    })
-
-
-# =====================================================================
-#  API: статус сушилки
-# =====================================================================
 
 @require_GET
 def api_dryer_status(request: HttpRequest) -> JsonResponse:
     s = DryerStatus.get()
-    idle_after_sec = 30
-    is_active = s.is_active
-    if s.last_update:
-        delta = (timezone.now() - s.last_update).total_seconds()
-        if delta > idle_after_sec:
-            is_active = False
-            if s.is_active:
-                s.is_active = False
-                s.save(update_fields=["is_active"])
-
+    # Потеря связи означает устаревшие данные, а не остановку оборудования.
+    online = bool(s.last_raw) and (timezone.now() - s.last_update).total_seconds() <= 30
     current = TrackedObject.objects.filter(is_drying=True).first()
-
     return JsonResponse({
-        "active":   is_active,
+        "active": s.is_active,
+        "online": online,
         "humidity": s.last_humidity,
-        "temp":     s.last_temp,
-        "updated":  timezone.localtime(s.last_update).strftime("%H:%M:%S") if s.last_update else None,
+        "temp": s.last_temp,
+        "updated": timezone.localtime(s.last_update).strftime("%H:%M:%S") if s.last_raw else None,
         "umbrella": {
-            "uid":  current.irf_tag if current else None,
-            "name": (current.name if current else "") or "",
+            "uid": current.irf_tag,
+            "name": current.name or "",
         } if current else None,
     })
-
-
-# =====================================================================
-#  API: ручное завершение сушки
-# =====================================================================
-
-@csrf_exempt
-@require_POST
-def api_dryer_done(request: HttpRequest) -> JsonResponse:
-    try:
-        data = json.loads(request.body.decode("utf-8"))
-    except Exception:
-        data = {}
-    uid = (data.get("uid") or "").strip()
-    if not uid:
-        return JsonResponse({"ok": False, "message": "uid required"}, status=400)
-    try:
-        obj = TrackedObject.objects.get(irf_tag=uid)
-    except TrackedObject.DoesNotExist:
-        return JsonResponse({"ok": False, "message": "not found"}, status=404)
-
-    obj.is_drying     = False
-    obj.needs_drying  = False
-    obj.last_dried_at = timezone.now()
-    obj.save(update_fields=["is_drying", "needs_drying", "last_dried_at"])
-    return JsonResponse({"ok": True})

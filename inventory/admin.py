@@ -14,13 +14,13 @@ class TrackedObjectAdmin(admin.ModelAdmin):
     list_display = (
         "irf_tag", "name",
         "cell", "home_cell",
-        "needs_drying", "is_drying",
+        "is_drying",
         "last_humidity", "last_temp", "last_dried_at",
     )
-    list_filter   = ("needs_drying", "is_drying", "cell")
+    list_filter   = ("is_drying", "cell")
     search_fields = ("irf_tag", "name")
     autocomplete_fields = ("cell", "home_cell")
-    readonly_fields = ("last_dried_at", "created_at")
+    readonly_fields = ("needs_drying", "is_drying", "last_humidity", "last_temp", "last_dried_at", "created_at")
     ordering = ("irf_tag",)
 
 
@@ -47,4 +47,4 @@ class HandoutAdmin(admin.ModelAdmin):
 @admin.register(DryerStatus)
 class DryerStatusAdmin(admin.ModelAdmin):
     list_display = ("is_active", "last_humidity", "last_temp", "last_update")
-    readonly_fields = ("last_update", "last_raw")
+    readonly_fields = ("is_active", "last_humidity", "last_temp", "last_update", "last_raw")
