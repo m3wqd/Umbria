@@ -5,7 +5,7 @@ import os
 DEBUG = os.environ.get("DJANGO_DEBUG", "0") == "1"
 
 ALLOWED_HOSTS = [
-    "77.221.158.172",
+    "83.141.95.60",
     "localhost",
     "127.0.0.1",
 ]
@@ -15,8 +15,8 @@ SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-secret-key-change-me")
 
 # CSRF для HTTPS (если будет)
 CSRF_TRUSTED_ORIGINS = [
-    "http://77.221.158.172",
-    "http://77.221.158.172:8000",
+    "http://83.141.95.60",
+    "http://83.141.95.60:8000",
 ]
 BASE_DIR = Path(__file__).resolve().parent.parent
 
