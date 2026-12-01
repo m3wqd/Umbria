@@ -21,13 +21,14 @@ const char* DEVICE_TOKEN = "BMSTU2026";
 constexpr uint8_t RFID_SCK = 18;
 constexpr uint8_t RFID_MISO = 19;
 constexpr uint8_t RFID_MOSI = 23;
-constexpr uint8_t RFID_SS = 21;
-constexpr uint8_t RFID_RST = 22;
-constexpr uint8_t LOCK_PIN = 26;
+constexpr uint8_t RFID_SS_PIN = 5;
+constexpr uint8_t RFID_RST_PIN = 4;
+// GPIO2 is a boot-strapping pin: relay input must not force it HIGH during upload.
+constexpr uint8_t RELAY_PIN = 2;
 constexpr bool LOCK_ACTIVE_LOW = true;
-constexpr uint8_t MP3_RX = 16;       // ESP RX <- DFPlayer TX
-constexpr uint8_t MP3_TX = 17;       // ESP TX -> DFPlayer RX (via 1k resistor)
-constexpr uint8_t MP3_VOLUME = 22;   // 0..30
+constexpr uint8_t DFPLAYER_RX = 16;       // ESP RX <- DFPlayer TX
+constexpr uint8_t DFPLAYER_TX = 17;       // ESP TX -> DFPlayer RX (via 1k resistor)
+constexpr uint8_t DGPLAYER_VOL = 30;   // 0..30
 constexpr bool ENABLE_MP3 = true;   // false if no player is connected
 constexpr unsigned long OPEN_MS = 8000;
 constexpr unsigned long CARD_COOLDOWN_MS = 5000;
@@ -36,7 +37,7 @@ constexpr uint8_t ABSENT_SAMPLES = 4;
 // Server compares UserTag.pass_tag exactly. Default matches "93 94 31 30".
 constexpr bool UID_WITH_SPACES = true;
 
-MFRC522 rfid(RFID_SS, RFID_RST);
+MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
 HardwareSerial mp3Serial(2);
 DFRobotDFPlayerMini player;
 WiFiClient client;
@@ -54,10 +55,10 @@ unsigned long lastStatusAt = 0;
 
 void setLock(bool open) {
     const int level = (open != LOCK_ACTIVE_LOW) ? HIGH : LOW;
-    digitalWrite(LOCK_PIN, level);
+    digitalWrite(RELAY_PIN, level);
     if (lockOpen != open) {
         Serial.printf("LOCK -> %s | GPIO%u=%s\n", open ? "OPEN" : "CLOSED",
-                      LOCK_PIN, level == LOW ? "LOW" : "HIGH");
+                      RELAY_PIN, level == LOW ? "LOW" : "HIGH");
     }
     lockOpen = open;
     if (open) openedAt = millis();
@@ -235,19 +236,19 @@ void handleSerial() {
 }
 
 void setup() {
-    digitalWrite(LOCK_PIN, LOCK_ACTIVE_LOW ? HIGH : LOW);
-    pinMode(LOCK_PIN, OUTPUT);
+    digitalWrite(RELAY_PIN, LOCK_ACTIVE_LOW ? HIGH : LOW);
+    pinMode(RELAY_PIN, OUTPUT);
     Serial.begin(115200);
     Serial.println("\nUMBRIA ESP32 RENT | one card reader | lock relay + DFPlayer");
-    SPI.begin(RFID_SCK, RFID_MISO, RFID_MOSI, RFID_SS);
+    SPI.begin(RFID_SCK, RFID_MISO, RFID_MOSI, RFID_SS_PIN);
     rfid.PCD_Init();
     const byte version = rfid.PCD_ReadRegister(MFRC522::VersionReg);
     rfidReady = version != 0x00 && version != 0xFF;
     Serial.printf("RC522 version=0x%02X ready=%s\n", version, rfidReady ? "yes" : "no");
     if (ENABLE_MP3) {
-        mp3Serial.begin(9600, SERIAL_8N1, MP3_RX, MP3_TX);
+        mp3Serial.begin(9600, SERIAL_8N1, DFPLAYER_RX, DFPLAYER_TX);
         mp3Ready = player.begin(mp3Serial);
-        if (mp3Ready) player.volume(MP3_VOLUME);
+        if (mp3Ready) player.volume(DGPLAYER_VOL);
         else Serial.println("DFPlayer not detected; check SD card, power and UART wiring");
     }
     WiFi.persistent(false);

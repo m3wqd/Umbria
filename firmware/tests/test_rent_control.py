@@ -33,7 +33,7 @@ class RentLockTests(unittest.TestCase):
 #include <string>
 #include <climits>
 using String=std::string;
-const int HIGH=1, LOW=0, LOCK_PIN=26;
+const int HIGH=1, LOW=0;
 const unsigned long OPEN_MS=8000;
 bool LOCK_ACTIVE_LOW=true,lockOpen=false,needsReconciliation=false;
 unsigned long now=0,openedAt=0;
@@ -42,6 +42,9 @@ unsigned long millis(){return now;}
 void digitalWrite(int,int level){pinLevel=level;}
 struct Logger{template<typename... T> void printf(T...){} template<typename... T> void println(T...){} } Serial;
 '''
+        pin = re.search(r"constexpr uint8_t (RELAY_PIN|LOCK_PIN) = (\d+);", source)
+        self.assertIsNotNone(pin)
+        harness += f"\nconst int {pin.group(1)}={pin.group(2)};\n"
         harness += "\n".join(extract(source, t, n) for t, n in [
             ("void", "setLock"), ("void", "updateLock"),
             ("bool", "knownAction"), ("bool", "canUnlock"), ("void", "markUncertain"),
