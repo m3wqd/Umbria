@@ -1,28 +1,8 @@
-/*
- * ═══════════════════════════════════════════════════════════
- *   UMBRIA — СТАНЦИЯ СУШКИ ЗОНТОВ
- *   Плата:    ESP8266 (NodeMCU / Wemos D1 mini)
- *   Датчики:  RC522 (RFID) + DHT11 (температура/влажность)
- *   Реле:     ТЭН 220В + кулер 12В
- *   Сервер:   Django на 193.233.217.190
- * ═══════════════════════════════════════════════════════════
- *
- *   ЛОГИКА РАБОТЫ:
- *   1. Читает RFID и сверяет UID с базой на сервере до запуска.
- *   2. Сама запускает и останавливает ТЭН и кулер.
- *   3. Запуск при H > 45%, остановка при T > 45 C или H <= 45%.
- *   4. Передаёт температуру и is_drying; принимает ручной запрос остановки.
- *
- *   КОМАНДЫ ЧЕРЕЗ SERIAL (115200):
- *     s  = ручной старт сушки
- *     x  = ручная остановка
- *     h  = имитация влажности 80%
- *     l  = имитация влажности 30%
- *     r  = сброс UID
- *     ?  = справка
- * ═══════════════════════════════════════════════════════════
+/* Umbria dryer: ESP8266 + RC522 + DHT11 + two active-LOW relays.
+ * Server: checks RFID, stores telemetry, forwards manual stop requests.
+ * ESP8266: controls drying, temperature cutoff, cooldown and both relays.
+ * Serial Monitor: 115200 baud. All messages use ASCII.
  */
-
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
@@ -31,563 +11,301 @@
 #include <MFRC522.h>
 #include <DHT.h>
 
-// ╔═══════════════════════════════════════════════════════╗
-// ║              НАСТРОЙКИ (ЗАПОЛНИТЕ!)                   ║
-// ╚═══════════════════════════════════════════════════════╝
+// Fill these in before uploading. Use your actual Django server address.
+const char* WIFI_SSID = "YOUR_WIFI";
+const char* WIFI_PASSWORD = "YOUR_PASSWORD";
+const char* SERVER_URL = "http://193.233.217.190";
+const char* DEVICE_TOKEN = "BMSTU2026";
 
-// ─── Wi-Fi ────────────────────────────────────────────────
-const char* WIFI_SSID     = "mewqd";
-const char* WIFI_PASSWORD = "tesper12";
+// NodeMCU / Wemos D1 mini. These are GPIO numbers, not D-label numbers.
+constexpr uint8_t RFID_SS_PIN = 2;       // D4
+constexpr uint8_t RFID_RST_PIN = 0;      // D3
+constexpr uint8_t DHT_PIN = 4;           // D2
+constexpr uint8_t HEATER_PIN = 5;        // D1
+constexpr uint8_t FAN_PIN = 16;          // D0: move fan relay input from D8!
+// RC522 SPI: SCK=D5(GPIO14), MISO=D6(GPIO12), MOSI=D7(GPIO13).
+// Active LOW: LOW=ON, HIGH=OFF. D8/GPIO15 is LOW during boot; do not use it.
+constexpr uint8_t RELAY_ON = LOW;
+constexpr uint8_t RELAY_OFF = HIGH;
+constexpr float HUMIDITY_LIMIT = 45.0f;
+constexpr float TEMP_LIMIT = 45.0f;
+constexpr unsigned long SENSOR_MS = 2000;
+constexpr unsigned long TELEMETRY_MS = 2000;
+constexpr unsigned long RETRY_MS = 1000;
+constexpr unsigned long DEBUG_MS = 2000;
+constexpr unsigned long MAX_DRYING_MS = 30UL * 60UL * 1000UL;
+constexpr unsigned long COOLING_MS = 60000;
 
-// ─── Сервер Django ────────────────────────────────────────
-const char* DRYER_URL     = "http://83.141.95.60:8000/api/dryer/";
-const char* RFID_CHECK_URL = "http://83.141.95.60:8000/api/dryer/check/";
-const char* DEVICE_TOKEN  = "BMSTU2026";
-
-// ╔═══════════════════════════════════════════════════════╗
-// ║                   ПИНЫ (ESP8266)                      ║
-// ╚═══════════════════════════════════════════════════════╝
-
-// ─── RC522 (RFID) ─────────────────────────────────────────
-//   3.3V → 3V3
-//   GND  → GND
-//   SDA/SS → D4 (GPIO2)
-//   SCK  → D5 (GPIO14)  ← аппаратный SPI
-//   MOSI → D7 (GPIO13)  ← аппаратный SPI
-//   MISO → D6 (GPIO12)  ← аппаратный SPI
-//   RST  → D3 (GPIO0)
-#define RST_PIN       0    // D3
-#define SS_PIN        2    // D4
-
-// ─── DHT11 (температура/влажность) ────────────────────────
-//   VCC  → 3V3
-//   GND  → GND
-//   DATA → D2 (GPIO4)
-#define DHTPIN        4    // D2
-
-// ─── РЕЛЕ ─────────────────────────────────────────────────
-//   IN1 (ТЭН)   → D1 (GPIO5)
-//   IN2 (Кулер) → D8 (GPIO15)
-//   VCC         → 5V (от блока питания!)
-//   GND         → GND
-#define RELAY_HEATER  5    // D1 — ТЭН 220В
-#define RELAY_FAN     15   // D8 — Кулер 12В
-
-// false: реле включается HIGH; true: реле включается LOW.
-// Настройте отдельно под каждый физический модуль.
-const bool HEATER_ACTIVE_LOW = false;
-const bool FAN_ACTIVE_LOW = false;
+enum class Mode { Idle, Drying, Cooling };
+Mode mode = Mode::Idle;
+MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
+DHT dht(DHT_PIN, DHT11);
+WiFiClient wifiClient;
+String umbrellaUid;
+String lastScannedUid;
+bool armed = false;
+bool sensorValid = false;
+bool hasSample = false;
 bool heaterOn = false;
 bool fanOn = false;
+bool telemetryDirty = true;
+float temperature = 0;
+float humidity = 0;
+uint32_t stopAckId = 0;
+unsigned long lastSensor = 0;
+unsigned long lastTelemetryAttempt = 0;
+unsigned long lastDebug = 0;
+unsigned long cycleStarted = 0;
+unsigned long coolingStarted = 0;
+const char* eventName = "status";
 
-void setHeater(bool on) {
-    bool changed = heaterOn != on;
-    heaterOn = on;
-    int level = (on != HEATER_ACTIVE_LOW) ? HIGH : LOW;
-    digitalWrite(RELAY_HEATER, level);
-    if (changed) {
-        Serial.printf("[%lu ms] RELAY HEATER -> %s | GPIO%d=%s | active_low=%s\n",
-                      millis(), on ? "ON" : "OFF", RELAY_HEATER,
-                      level == HIGH ? "HIGH" : "LOW", HEATER_ACTIVE_LOW ? "yes" : "no");
-    }
+const char* modeName() {
+    if (mode == Mode::Drying) return "DRYING";
+    if (mode == Mode::Cooling) return "COOLING";
+    return "IDLE";
 }
 
-void setFan(bool on) {
-    bool changed = fanOn != on;
-    fanOn = on;
-    int level = (on != FAN_ACTIVE_LOW) ? HIGH : LOW;
-    digitalWrite(RELAY_FAN, level);
-    if (changed) {
-        Serial.printf("[%lu ms] RELAY FAN -> %s | GPIO%d=%s | active_low=%s\n",
-                      millis(), on ? "ON" : "OFF", RELAY_FAN,
-                      level == HIGH ? "HIGH" : "LOW", FAN_ACTIVE_LOW ? "yes" : "no");
+void setRelay(uint8_t pin, bool on, bool& stored, const char* name) {
+    digitalWrite(pin, on ? RELAY_ON : RELAY_OFF);
+    if (stored != on) {
+        Serial.printf("[%lu ms] RELAY %s -> %s | GPIO%u=%s\n",
+                      millis(), name, on ? "ON" : "OFF", pin, on ? "LOW" : "HIGH");
     }
+    stored = on;
 }
 
-// ╔═══════════════════════════════════════════════════════╗
-// ║              ПАРАМЕТРЫ СУШКИ                          ║
-// ╚═══════════════════════════════════════════════════════╝
-
-const float HUMIDITY_WET = 45.0;      // % → мокрый зонт
-const float HUMIDITY_DRY = 45.0;      // % → зонт высох
-const float MAX_TEMP     = 45.0;      // °C → защита от перегрева
-
-const unsigned long DRYING_TIMEOUT       = 30UL * 60UL * 1000UL;  // 30 минут макс
-const unsigned long COOLDOWN_SECONDS     = 60;                     // остывание после сушки
-const unsigned long RELAY_DEBUG_INTERVAL = 2000;                   // лог состояния реле
-const unsigned long SENSOR_READ_INTERVAL = 2000;                   // чтение DHT11
-const unsigned long CONTROL_POLL_INTERVAL = 2000;                 // получение запроса остановки при сушке
-const unsigned long STATUS_SEND_INTERVAL = 15000;                  // отправка статуса
-
-// ╔═══════════════════════════════════════════════════════╗
-// ║              ГЛОБАЛЬНЫЕ ПЕРЕМЕННЫЕ                    ║
-// ╚═══════════════════════════════════════════════════════╝
-
-MFRC522 mfrc522(SS_PIN, RST_PIN);
-DHT dht(DHTPIN, DHT11);
-WiFiClient wifiClient;
-
-String currentUmbrellaID = "";
-float   temp = 0;
-float   humidity = 0;
-
-bool    isDrying = false;
-bool    wasInterrupted = false;
-unsigned long stopAckID = 0;
-bool    umbrellaVerified = false;
-bool    isCooling = false;
-bool    sensorValid = false;
-bool    hasSensorReading = false;
-unsigned long coolingStartTime = 0;
-unsigned long dryingStartTime  = 0;
-unsigned long lastSensorRead   = 0;
-unsigned long lastWiFiRetry    = 0;
-unsigned long lastStatusSend   = 0;
-unsigned long lastRelayDebug   = 0;
-String  lastRfidUID = "";
-
-// ON/OFF — команда реле, GPIO — считанный уровень вывода, не обратная связь контактов.
-void logRelayStatus() {
-    Serial.printf("[%lu ms] RELAYS mode=%s | heater=%s GPIO%d=%s | fan=%s GPIO%d=%s | T=%.1f C H=%.1f%% sensor=%s\n",
-                  millis(), isCooling ? "COOLING" : (isDrying ? "DRYING" : "IDLE"),
-                  heaterOn ? "ON" : "OFF", RELAY_HEATER,
-                  digitalRead(RELAY_HEATER) == HIGH ? "HIGH" : "LOW",
-                  fanOn ? "ON" : "OFF", RELAY_FAN,
-                  digitalRead(RELAY_FAN) == HIGH ? "HIGH" : "LOW",
-                  temp, humidity, sensorValid ? "OK" : "ERROR");
+void relays(bool heater, bool fan) {
+    setRelay(HEATER_PIN, heater, heaterOn, "HEATER");
+    setRelay(FAN_PIN, fan, fanOn, "FAN");
 }
 
-void connectToWiFi();
-void readSensors();
-void checkRFID();
-void startDrying();
-void manageDrying();
-void stopDrying(bool success);
-void interruptDrying();
-void finishDrying();
-bool verifyUmbrella(const String& uid);
-void sendStatus();
-String sendToServer(const String& jsonBody, bool silent, const char* url);
-void handleSerialCommands();
-
-// ═══════════════════════════════════════════════════════════
-//                         SETUP
-// ═══════════════════════════════════════════════════════════
-void setup() {
-    Serial.begin(115200);
-    delay(100);
-
-    Serial.println("\n\n==========================================");
-    Serial.println("| UMBRIA ESP8266 DRYER v2 |");
-    Serial.println("| Local drying + server RFID check |");
-    Serial.println("==========================================\n");
-
-    // Пины реле (изначально ВЫКЛ)
-    setHeater(false);
-    setFan(false);
-    pinMode(RELAY_HEATER, OUTPUT);
-    pinMode(RELAY_FAN, OUTPUT);
-
-    // RFID
-    SPI.begin();
-    mfrc522.PCD_Init();
-    byte ver = mfrc522.PCD_ReadRegister(mfrc522.VersionReg);
-    Serial.print("RC522: ");
-    if (ver == 0x00 || ver == 0xFF) {
-        Serial.println("NOT FOUND! Check wiring.");
-    } else {
-        Serial.printf("OK (v0x%02X)\n", ver);
-    }
-
-    // DHT11
-    dht.begin();
-    Serial.println("DHT11: initialized");
-
-    // Wi-Fi
-    connectToWiFi();
-
-    // Первое чтение датчиков
-    delay(1500);
-    readSensors();
-    logRelayStatus();
-
-    Serial.println("\n===========================================");
-    Serial.println("System ready");
-    Serial.println("Waiting for RFID tag");
-    Serial.println("===========================================");
-    Serial.println("Serial commands: s x h l r ?\n");
+void printStatus() {
+    Serial.printf("[%lu ms] mode=%s T=%.1f C H=%.1f%% sensor=%s armed=%s WiFi=%s\n",
+                  millis(), modeName(), temperature, humidity,
+                  sensorValid ? "OK" : "ERROR", armed ? "yes" : "no",
+                  WiFi.status() == WL_CONNECTED ? "OK" : "OFFLINE");
+    Serial.printf("  HEATER=%s GPIO%u=%s | FAN=%s GPIO%u=%s | UID=%s\n",
+                  heaterOn ? "ON" : "OFF", HEATER_PIN,
+                  digitalRead(HEATER_PIN) == LOW ? "LOW" : "HIGH",
+                  fanOn ? "ON" : "OFF", FAN_PIN,
+                  digitalRead(FAN_PIN) == LOW ? "LOW" : "HIGH", umbrellaUid.c_str());
 }
 
-// ═══════════════════════════════════════════════════════════
-//                         LOOP
-// ═══════════════════════════════════════════════════════════
-void loop() {
-    // Wi-Fi reconnect
-    if (WiFi.status() != WL_CONNECTED && millis() - lastWiFiRetry >= 10000) {
-        WiFi.reconnect();
-        lastWiFiRetry = millis();
-    }
-
-    // Чтение DHT11
-    if (millis() - lastSensorRead >= SENSOR_READ_INTERVAL) {
-        readSensors();
-        lastSensorRead = millis();
-    }
-
-    // Управление работает и при отсутствии сервера/Wi-Fi.
-    if (isCooling) {
-        if (!sensorValid || temp > MAX_TEMP) {
-            interruptDrying();
-        } else if (millis() - coolingStartTime >= COOLDOWN_SECONDS * 1000UL) {
-            finishDrying();
-        }
-    } else if (isDrying) {
-        manageDrying();
-    } else {
-        setHeater(false);
-        setFan(false);
-        checkRFID();
-        // Подтверждённый зонт может намокнуть после первого чтения метки.
-        if (umbrellaVerified) startDrying();
-    }
-
-    // Во время сушки и остывания показываем состояние каждые 2 секунды.
-    if ((isDrying || heaterOn || fanOn) && millis() - lastRelayDebug >= RELAY_DEBUG_INTERVAL) {
-        logRelayStatus();
-        lastRelayDebug = millis();
-    }
-
-    // Периодический статус
-    if (millis() - lastStatusSend >= (isDrying ? CONTROL_POLL_INTERVAL : STATUS_SEND_INTERVAL)) {
-        sendStatus();
-        lastStatusSend = millis();
-    }
-
-    // Команды Serial
-    if (Serial.available()) {
-        handleSerialCommands();
-    }
-
-    delay(50);
+void stopCycle(bool finished, const char* reason) {
+    // Outputs are switched OFF before any network operation.
+    relays(false, false);
+    mode = Mode::Idle;
+    armed = false;
+    eventName = finished ? "finished" : "stopped";
+    telemetryDirty = true;
+    // Keep UID for subsequent telemetry and keep duplicate-scan protection.
+    Serial.printf("STOP: %s\n", reason);
+    printStatus();
 }
 
-// ═══════════════════════════════════════════════════════════
-//                       WI-FI
-// ═══════════════════════════════════════════════════════════
-void connectToWiFi() {
-    Serial.print("Wi-Fi");
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-    int attempts = 0;
-    while (WiFi.status() != WL_CONNECTED && attempts < 40) {
-        delay(500);
-        Serial.print(".");
-        attempts++;
-    }
-
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.print(" IP: ");
-        Serial.println(WiFi.localIP());
-    } else {
-        Serial.println(" connection failed");
-    }
-}
-
-// ═══════════════════════════════════════════════════════════
-//                   ЧТЕНИЕ ДАТЧИКОВ
-// ═══════════════════════════════════════════════════════════
-void readSensors() {
-    float t = dht.readTemperature();
-    float h = dht.readHumidity();
-    sensorValid = !isnan(t) && !isnan(h);
+void readSensor() {
+    lastSensor = millis();
+    const float t = dht.readTemperature();
+    const float h = dht.readHumidity();
+    sensorValid = isfinite(t) && isfinite(h) && h >= 0 && h <= 100;
     if (sensorValid) {
-        hasSensorReading = true;
-        temp = t;
+        temperature = t;
         humidity = h;
-    }
-
-    // Короткий лог
-    if (isDrying) {
-        // (в процессе сушки печатается из manageDrying)
+        hasSample = true;
     } else {
-        Serial.printf("IDLE %lus | T=%.1f C | H=%.1f%%\n",
-                      millis() / 1000, temp, humidity);
+        Serial.println("DHT ERROR: start blocked; last valid sample retained for telemetry");
     }
 }
 
-// ═══════════════════════════════════════════════════════════
-//      ЛОКАЛЬНЫЙ RFID — ЕСЛИ МЕТКУ ПРИЛОЖИЛИ НАПРЯМУЮ
-// ═══════════════════════════════════════════════════════════
-void checkRFID() {
-    if (!mfrc522.PICC_IsNewCardPresent()) return;
-    if (!mfrc522.PICC_ReadCardSerial())   return;
-
-    String uid = "";
-    for (byte i = 0; i < mfrc522.uid.size; i++) {
-        if (mfrc522.uid.uidByte[i] < 0x10) uid += "0";
-        uid += String(mfrc522.uid.uidByte[i], HEX);
+void controlDryer() {
+    if (mode != Mode::Idle) {
+        if (!sensorValid) {
+            stopCycle(false, "sensor error");
+            return;
+        }
+        if (temperature > TEMP_LIMIT) {
+            stopCycle(false, "temperature ABOVE 45 C");
+            return;
+        }
     }
-    uid.toUpperCase();
-
-    mfrc522.PICC_HaltA();
-    mfrc522.PCD_StopCrypto1();
-    if (uid == lastRfidUID) return;
-
-    // Подтверждение регистрации обязательно до включения реле.
-    umbrellaVerified = false;
-    currentUmbrellaID = "";
-    if (!verifyUmbrella(uid)) {
-        Serial.println("RFID not verified by server; start blocked");
-        return;
-    }
-    currentUmbrellaID = uid;
-    umbrellaVerified = true;
-    lastRfidUID = uid;
-    Serial.print("RFID found in database: ");
-    Serial.println(uid);
-
-    if (!sensorValid) {
-        Serial.println("Sensor error; start blocked");
-    } else if (temp > MAX_TEMP) {
-        Serial.println("Temperature above 45 C; start blocked");
-    } else if (humidity > HUMIDITY_WET) {
-        Serial.println("Umbrella wet; starting drying");
-        startDrying();
-    } else if (humidity < HUMIDITY_DRY) {
-        Serial.println("Umbrella already dry; drying not needed");
+    if (mode == Mode::Drying) {
+        if (millis() - cycleStarted >= MAX_DRYING_MS) {
+            stopCycle(false, "30 minute timeout");
+        } else if (humidity <= HUMIDITY_LIMIT) {
+            mode = Mode::Cooling;
+            coolingStarted = millis();
+            relays(false, true);
+            telemetryDirty = true;
+            Serial.println("DRY: heater OFF; fan cooldown for 60 s");
+        } else {
+            relays(true, true);
+        }
+    } else if (mode == Mode::Cooling) {
+        relays(false, true);
+        if (millis() - coolingStarted >= COOLING_MS) {
+            stopCycle(true, "drying and cooldown finished");
+        }
     } else {
-        Serial.println("Humidity normal; drying not needed");
-    }
-
-    sendStatus();
-    delay(1500);
-}
-
-// ═══════════════════════════════════════════════════════════
-//                    ЗАПУСК СУШКИ
-// ═══════════════════════════════════════════════════════════
-void startDrying() {
-    if (isDrying || !sensorValid || !umbrellaVerified ||
-        currentUmbrellaID.length() == 0 || humidity <= HUMIDITY_WET || temp > MAX_TEMP) return;
-    wasInterrupted = false;
-    isDrying = true;
-    dryingStartTime = millis();
-
-    setHeater(true);
-    setFan(true);
-
-    Serial.println("\nDRYING STARTED");
-    Serial.println("Heater: controlled locally");
-    Serial.println("Fan: ON\n");
-
-    sendStatus();
-}
-
-// ═══════════════════════════════════════════════════════════
-//                  ПРОЦЕСС СУШКИ
-// ═══════════════════════════════════════════════════════════
-void manageDrying() {
-    unsigned long dryingTime = (millis() - dryingStartTime) / 1000;
-
-    if (!sensorValid) {
-        Serial.println("Sensor error; both relays OFF");
-        stopDrying(false);
-        return;
-    }
-
-    // Превышение 45 C прерывает цикл, оба реле выключаются.
-    // Повторный запуск требует нового подтверждения RFID.
-    if (temp > MAX_TEMP) {
-        Serial.println("Temperature above 45 C; DRYING STOPPED");
-        interruptDrying();
-        return;
-    }
-
-    // Зонт высох
-    if (humidity <= HUMIDITY_DRY && dryingTime > 10) {
-        Serial.println("\n===========================================");
-        Serial.printf("Umbrella dry after %lu s\n", dryingTime);
-        Serial.println("===========================================");
-        stopDrying(true);
-        return;
-    }
-
-    // Таймаут
-    if (dryingTime > DRYING_TIMEOUT / 1000) {
-        Serial.println("\n===========================================");
-        Serial.println("Drying timeout");
-        Serial.println("===========================================");
-        stopDrying(false);
-        return;
-    }
-
-
-}
-
-// ═══════════════════════════════════════════════════════════
-//                  ОСТАНОВКА СУШКИ
-// ═══════════════════════════════════════════════════════════
-void stopDrying(bool success) {
-    setHeater(false);
-    if (success) {
-        // Неблокирующее остывание: датчики и телеметрия продолжают работать.
-        Serial.println("COOLING: heater OFF, fan ON for 60 s");
-        isCooling = true;
-        coolingStartTime = millis();
-        sendStatus();
-    } else {
-        interruptDrying();
+        relays(false, false);
+        if (armed && sensorValid && humidity > HUMIDITY_LIMIT && temperature <= TEMP_LIMIT) {
+            armed = false;
+            mode = Mode::Drying;
+            cycleStarted = millis();
+            eventName = "start";
+            relays(true, true);
+            telemetryDirty = true;
+            Serial.println("START: RFID verified, humidity ABOVE 45%, temperature <= 45 C");
+            printStatus();
+        }
     }
 }
 
-void interruptDrying() {
-    // Отключаем оба реле до любых сетевых запросов.
-    String stoppedUID = currentUmbrellaID;
-    wasInterrupted = true;
-    finishDrying();
-    // Та же метка не должна сразу повторно запускать остановленный цикл.
-    lastRfidUID = stoppedUID;
+bool postJson(const char* path, const String& body, String& response) {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    HTTPClient http;
+    http.setTimeout(1000);
+    const String url = String(SERVER_URL) + path;
+    if (!http.begin(wifiClient, url)) return false;
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Device-Token", DEVICE_TOKEN);
+    const int code = http.POST(body);
+    response = code > 0 ? http.getString() : "";
+    http.end();
+    if (code != 200) {
+        Serial.printf("HTTP %s -> %d: %s\n", path, code, response.c_str());
+        return false;
+    }
+    return true;
 }
 
-void finishDrying() {
-    setHeater(false);
-    setFan(false);
-    isDrying = false;
-    isCooling = false;
-    logRelayStatus();
-    sendStatus();
-    currentUmbrellaID = "";
-    umbrellaVerified = false;
-    lastRfidUID = "";
-}
-
-// Сервер подтверждает только наличие RFID в БД, решение о сушке локальное.
-bool verifyUmbrella(const String& uid) {
+bool verifyUid(const String& uid) {
     StaticJsonDocument<256> request;
     request["uid"] = uid;
-    String body;
+    String body, response;
     serializeJson(request, body);
-    String response = sendToServer(body, false, RFID_CHECK_URL);
-    if (response.length() == 0) return false;
+    if (!postJson("/api/dryer/check/", body, response)) return false;
     StaticJsonDocument<256> result;
     if (deserializeJson(result, response)) return false;
     return result["ok"].is<bool>() && result["ok"].as<bool>() &&
            result["registered"].is<bool>() && result["registered"].as<bool>();
 }
 
-// Arduino передаёт телеметрию и принимает только ручной запрос остановки.
-void sendStatus() {
-    if (!hasSensorReading) return;
-    StaticJsonDocument<256> doc;
-    doc["uid"] = currentUmbrellaID;
-    doc["temp"] = temp;
-    doc["humidity"] = humidity;
-    doc["is_drying"] = isDrying;
-    doc["stop_ack_id"] = stopAckID;
-    if (wasInterrupted) doc["event"] = "stopped";
-    String body;
-    serializeJson(doc, body);
-    String response = sendToServer(body, true, DRYER_URL);
+void sendTelemetry() {
+    if (!hasSample) return;
+    lastTelemetryAttempt = millis();
+    StaticJsonDocument<384> request;
+    request["uid"] = umbrellaUid;
+    request["temp"] = temperature;
+    request["humidity"] = humidity;
+    request["is_drying"] = mode != Mode::Idle;
+    request["stop_ack_id"] = stopAckId;
+    request["event"] = eventName;
+    String body, response;
+    serializeJson(request, body);
+    if (!postJson("/api/dryer/", body, response)) return;
     StaticJsonDocument<256> result;
-    if (deserializeJson(result, response)) return;
-    if (result["ok"] != true || result["stop_requested"] != true ||
-        !result["stop_request_id"].is<unsigned long>()) return;
-    unsigned long requestID = result["stop_request_id"].as<unsigned long>();
-    if (requestID == 0 || requestID == stopAckID) return;
-    stopAckID = requestID;
-    // finishDrying отправит подтверждение с is_drying=false и stop_ack_id.
-    interruptDrying();
-}
-
-// ═══════════════════════════════════════════════════════════
-//      УНИВЕРСАЛЬНАЯ ОТПРАВКА POST JSON
-//      silent = true — не логировать успешные запросы
-// ═══════════════════════════════════════════════════════════
-String sendToServer(const String& jsonBody, bool silent, const char* url) {
-    if (WiFi.status() != WL_CONNECTED) {
-        if (!silent) Serial.println("No Wi-Fi");
-        return "";
-    }
-
-    HTTPClient http;
-    http.setTimeout(3000);
-
-    if (!http.begin(wifiClient, url)) {
-        if (!silent) Serial.println("http.begin failed");
-        return "";
-    }
-
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("X-Device-Token", DEVICE_TOKEN);
-
-    int code = http.POST(jsonBody);
-    String response = "";
-
-    if (code >= 200 && code < 300) {
-        response = http.getString();
-        if (!silent) {
-            Serial.printf("HTTP %d response: %s\n", code, response.c_str());
-        }
-    } else {
-        if (!silent) {
-            Serial.printf("HTTP error: %s\n", http.errorToString(code).c_str());
+    if (deserializeJson(result, response) || result["ok"] != true) return;
+    telemetryDirty = false;
+    if (result["stop_requested"] == true && result["stop_request_id"].is<uint32_t>()) {
+        const uint32_t id = result["stop_request_id"].as<uint32_t>();
+        if (id != 0 && id != stopAckId) {
+            stopAckId = id;
+            stopCycle(false, "operator stop request");
+            // Acknowledge in the next exchange; never call sendTelemetry recursively.
         }
     }
-
-    http.end();
-    return response;
 }
 
-// ══════════════════════════════════════════════════���════════
-//                КОМАНДЫ ЧЕРЕЗ SERIAL
-// ═══════════════════════════════════════════════════════════
-void handleSerialCommands() {
-    char cmd = Serial.read();
-
-    switch (cmd) {
-        case 's':
-            Serial.println("\nMANUAL START");
-            if (!isDrying && umbrellaVerified) {
-                startDrying();
-            } else {
-                Serial.println("Scan a registered RFID tag first; dryer must be idle");
-            }
-            break;
-
-        case 'x':
-            Serial.println("\nMANUAL STOP");
-            if (isDrying) {
-                interruptDrying();
-            } else {
-                Serial.println("Dryer is idle");
-            }
-            break;
-
-        case 'h':
-            humidity = 80.0;
-            Serial.println("\nSimulate H=80% (wet)");
-            break;
-
-        case 'l':
-            humidity = 30.0;
-            Serial.println("\nSimulate H=30% (dry)");
-            break;
-
-        case 'r':
-            lastRfidUID = "";
-            Serial.println("\nRFID UID reset");
-            break;
-
-        case '?':
-            Serial.println("\n=======================================");
-            Serial.println("s - manual start");
-            Serial.println("x - manual stop");
-            Serial.println("h - simulate 80% humidity");
-            Serial.println("l - simulate 30% humidity");
-            Serial.println("r - reset UID");
-            Serial.println("? - help");
-            Serial.println("=======================================\n");
-            break;
+void armUid(const String& uid) {
+    armed = false;
+    Serial.printf("RFID CHECK: %s\n", uid.c_str());
+    if (!verifyUid(uid)) {
+        Serial.println("RFID REJECTED or server offline; relays remain OFF");
+        return;
     }
+    umbrellaUid = uid;
+    lastScannedUid = uid;
+    eventName = "status";
+    Serial.println("RFID VERIFIED; checking pending stop before arming");
+    // A pending operator request must be handled before starting a new cycle.
+    armed = true;
+    telemetryDirty = true;
+    sendTelemetry();
+    if (telemetryDirty) {
+        armed = false;
+        Serial.println("Start blocked: telemetry not accepted or stop pending; scan again using r");
+    }
+    // Refresh sensor after the HTTP requests, before deciding whether to heat.
+    if (millis() - lastSensor >= SENSOR_MS) readSensor();
+    printStatus();
+}
+
+void scanRfid() {
+    if (mode != Mode::Idle || !rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) return;
+    String uid;
+    for (byte i = 0; i < rfid.uid.size; ++i) {
+        if (rfid.uid.uidByte[i] < 0x10) uid += '0';
+        uid += String(rfid.uid.uidByte[i], HEX);
+    }
+    uid.toUpperCase();
+    rfid.PICC_HaltA();
+    rfid.PCD_StopCrypto1();
+    if (uid != lastScannedUid) armUid(uid);
+}
+
+void handleSerial() {
+    while (Serial.available()) {
+        const char command = Serial.read();
+        if (command == 'x') {
+            stopCycle(false, "local Serial stop");
+        } else if (command == 'r' && mode == Mode::Idle) {
+            armed = false;
+            lastScannedUid = "";
+            Serial.println("RFID rescan enabled");
+        } else if (command == 's' && mode == Mode::Idle && umbrellaUid.length()) {
+            armUid(umbrellaUid);
+        } else if (command == '?') {
+            Serial.println("x=stop, r=allow RFID rescan, s=recheck last UID and arm, ?=status");
+            printStatus();
+        }
+    }
+}
+
+void setup() {
+    // HIGH=OFF for both active-LOW relay inputs, before Wi-Fi or sensors.
+    digitalWrite(HEATER_PIN, RELAY_OFF);
+    digitalWrite(FAN_PIN, RELAY_OFF);
+    pinMode(HEATER_PIN, OUTPUT);
+    pinMode(FAN_PIN, OUTPUT);
+    Serial.begin(115200);
+    Serial.println("\nUMBRIA ESP8266 | relays ACTIVE LOW | H > 45% | T <= 45 C");
+    SPI.begin();
+    rfid.PCD_Init();
+    dht.begin();
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    printStatus();
+}
+
+void loop() {
+    handleSerial();
+    if (millis() - lastSensor >= SENSOR_MS) readSensor();
+    controlDryer();
+    scanRfid();
+    controlDryer();
+    if (hasSample && millis() - lastTelemetryAttempt >=
+        (telemetryDirty ? RETRY_MS : TELEMETRY_MS)) {
+        sendTelemetry();
+    }
+    // Check local stop and sensor/timeout conditions after network calls too.
+    handleSerial();
+    if (millis() - lastSensor >= SENSOR_MS) readSensor();
+    controlDryer();
+    if (millis() - lastDebug >= DEBUG_MS) {
+        lastDebug = millis();
+        printStatus();
+    }
+    delay(10);
 }
