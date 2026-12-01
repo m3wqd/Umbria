@@ -1,6 +1,6 @@
 /* Umbria dryer: ESP8266 + RC522 + DHT11 + two active-LOW relays.
  * Server: checks RFID, stores telemetry, forwards manual stop requests.
- * ESP8266: controls drying, temperature cutoff, cooldown and both relays.
+ * ESP8266: controls drying, temperature cutoff and both relays.
  * Serial Monitor: 115200 baud. All messages use ASCII.
  */
 #include <Arduino.h>
@@ -34,9 +34,8 @@ constexpr unsigned long TELEMETRY_MS = 2000;
 constexpr unsigned long RETRY_MS = 1000;
 constexpr unsigned long DEBUG_MS = 2000;
 constexpr unsigned long MAX_DRYING_MS = 30UL * 60UL * 1000UL;
-constexpr unsigned long COOLING_MS = 60000;
 
-enum class Mode { Idle, Drying, Cooling };
+enum class Mode { Idle, Drying };
 Mode mode = Mode::Idle;
 MFRC522 rfid(RFID_SS_PIN, RFID_RST_PIN);
 DHT dht(DHT_PIN, DHT11);
@@ -56,34 +55,32 @@ unsigned long lastSensor = 0;
 unsigned long lastTelemetryAttempt = 0;
 unsigned long lastDebug = 0;
 unsigned long cycleStarted = 0;
-unsigned long coolingStarted = 0;
 const char* eventName = "status";
 
 const char* modeName() {
     if (mode == Mode::Drying) return "DRYING";
-    if (mode == Mode::Cooling) return "COOLING";
     return "IDLE";
 }
 
-void setRelay(uint8_t pin, bool on, bool& stored, const char* name) {
-    digitalWrite(pin, on ? RELAY_ON : RELAY_OFF);
-    if (stored != on) {
-        Serial.printf("[%lu ms] RELAY %s -> %s | GPIO%u=%s\n",
-                      millis(), name, on ? "ON" : "OFF", pin, on ? "LOW" : "HIGH");
+// One command for both active-LOW relay inputs. Write both pins before logging.
+void relays(bool on) {
+    const uint8_t level = on ? RELAY_ON : RELAY_OFF;
+    digitalWrite(HEATER_PIN, level);
+    digitalWrite(FAN_PIN, level);
+    const bool changed = heaterOn != on || fanOn != on;
+    heaterOn = on;
+    fanOn = on;
+    if (changed) {
+        Serial.printf("[%lu ms] BOTH RELAYS -> %s | GPIO%u=%s GPIO%u=%s\n",
+                      millis(), on ? "ON" : "OFF", HEATER_PIN,
+                      on ? "LOW" : "HIGH", FAN_PIN, on ? "LOW" : "HIGH");
     }
-    stored = on;
-}
-
-void relays(bool heater, bool fan) {
-    setRelay(HEATER_PIN, heater, heaterOn, "HEATER");
-    setRelay(FAN_PIN, fan, fanOn, "FAN");
 }
 
 const char* controlReason() {
     if (stopLatched) return "STOP_LATCHED: send s to resume";
     if (!sensorValid) return "WAIT: valid DHT sample required";
     if (temperature > TEMP_LIMIT) return "WAIT: temperature above 45 C";
-    if (mode == Mode::Cooling) return "COOLING: fan only";
     if (mode == Mode::Drying) return "RUNNING: humidity above 45%";
     if (humidity <= HUMIDITY_LIMIT) return "WAIT: humidity must be above 45%";
     return "READY: automatic start";
@@ -104,7 +101,7 @@ void printStatus() {
 
 void stopCycle(bool finished, const char* reason) {
     // Outputs are switched OFF before any network operation.
-    relays(false, false);
+    relays(false);
     mode = Mode::Idle;
     stopLatched = !finished;
     eventName = finished ? "finished" : "stopped";
@@ -143,26 +140,17 @@ void controlDryer() {
         if (millis() - cycleStarted >= MAX_DRYING_MS) {
             stopCycle(false, "30 minute timeout");
         } else if (humidity <= HUMIDITY_LIMIT) {
-            mode = Mode::Cooling;
-            coolingStarted = millis();
-            relays(false, true);
-            telemetryDirty = true;
-            Serial.println("DRY: heater OFF; fan cooldown for 60 s");
+            stopCycle(true, "humidity 45% or below; both relays OFF");
         } else {
-            relays(true, true);
-        }
-    } else if (mode == Mode::Cooling) {
-        relays(false, true);
-        if (millis() - coolingStarted >= COOLING_MS) {
-            stopCycle(true, "drying and cooldown finished");
+            relays(true);
         }
     } else {
-        relays(false, false);
+        relays(false);
         if (!stopLatched && sensorValid && humidity > HUMIDITY_LIMIT && temperature <= TEMP_LIMIT) {
             mode = Mode::Drying;
             cycleStarted = millis();
             eventName = "start";
-            relays(true, true);
+            relays(true);
             telemetryDirty = true;
             Serial.println("START: humidity ABOVE 45%, temperature <= 45 C (RFID not required)");
             printStatus();

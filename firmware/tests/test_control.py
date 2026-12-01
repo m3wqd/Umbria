@@ -31,11 +31,11 @@ class DryerControlTests(unittest.TestCase):
 #include <cstdint>
 #include <string>
 const int LOW=0, HIGH=1;
-enum class Mode { Idle, Drying, Cooling };
+enum class Mode { Idle, Drying };
 Mode mode=Mode::Idle;
 bool stopLatched=false, sensorValid=true, heaterOn=false, fanOn=false, telemetryDirty=false;
 float temperature=25, humidity=60;
-unsigned long now=0, cycleStarted=0, coolingStarted=0;
+unsigned long now=0, cycleStarted=0;
 unsigned long millis() { return now; }
 int pins[17]={};
 void digitalWrite(int pin,int value) { pins[pin]=value; }
@@ -48,13 +48,13 @@ void printStatus() {}
 '''
         harness += constants + "\n" + "\n".join(
             extract_function(source, name)
-            for name in ["setRelay", "relays", "stopCycle", "controlDryer"]
+            for name in ["relays", "stopCycle", "controlDryer"]
         )
         # There is deliberately no RFID, UID, Wi-Fi or server in this harness.
         harness += r'''
 void prepare(float h,float t) {
     mode=Mode::Idle;stopLatched=false;sensorValid=true;
-    humidity=h;temperature=t;now=0;relays(false,false);
+    humidity=h;temperature=t;now=0;relays(false);
 }
 int main() {
     prepare(45,25);controlDryer();assert(mode==Mode::Idle && !heaterOn && !fanOn);
@@ -70,10 +70,22 @@ int main() {
     prepare(60,25);controlDryer();sensorValid=false;controlDryer();assert(mode==Mode::Idle && !heaterOn && !fanOn);
     prepare(60,25);controlDryer();now=MAX_DRYING_MS;controlDryer();assert(mode==Mode::Idle && stopLatched);
     prepare(60,25);controlDryer();stopCycle(false,"operator stop");controlDryer();assert(mode==Mode::Idle && !heaterOn && !fanOn);
-    prepare(60,25);controlDryer();humidity=45;controlDryer();assert(mode==Mode::Cooling && !heaterOn && fanOn);
-    now=COOLING_MS;controlDryer();assert(mode==Mode::Idle && !heaterOn && !fanOn && !stopLatched);
+    prepare(60,25);controlDryer();humidity=45;controlDryer();assert(mode==Mode::Idle && !heaterOn && !fanOn && !stopLatched);
+    assert(pins[HEATER_PIN]==HIGH && pins[FAN_PIN]==HIGH);
+    assert(std::string(eventName)=="finished");
     humidity=46;controlDryer();assert(mode==Mode::Drying);
-    prepare(60,25);controlDryer();humidity=40;controlDryer();temperature=46;controlDryer();assert(mode==Mode::Idle && !heaterOn && !fanOn);
+    // Every combination and successive control update keeps both relays together.
+    for (float h : {40.0f,45.0f,46.0f,80.0f}) {
+        for (float t : {25.0f,45.0f,46.0f}) {
+            prepare(h,t);
+            for (int i=0;i<4;++i) {
+                controlDryer();
+                assert(heaterOn==fanOn);
+                assert(pins[HEATER_PIN]==pins[FAN_PIN]);
+                now+=2000;
+            }
+        }
+    }
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
