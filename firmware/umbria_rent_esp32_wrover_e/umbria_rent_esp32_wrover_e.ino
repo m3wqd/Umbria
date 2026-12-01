@@ -19,10 +19,11 @@ const char* SERVER_URL = "http://83.141.95.60:8000";
 const char* DEVICE_TOKEN = "BMSTU2026";
 
 // WROVER: GPIO16/17 are reserved for PSRAM; do not wire peripherals there.
-// SPI pins are set explicitly; UART2 is remapped to GPIO32/33.
-constexpr uint8_t RFID_SCK = 18;
-constexpr uint8_t RFID_MISO = 19;
-constexpr uint8_t RFID_MOSI = 23;
+// RC522 SPI remapped: SCK=14, MISO=27, MOSI=13, SS=21, RST=22.
+// UART2 is remapped to GPIO32/33. External JTAG must not use GPIO13/14.
+constexpr uint8_t RFID_SCK = 14;
+constexpr uint8_t RFID_MISO = 27;
+constexpr uint8_t RFID_MOSI = 13;
 constexpr uint8_t RFID_SS = 21;
 constexpr uint8_t RFID_RST = 22;
 constexpr uint8_t LOCK_PIN = 26;

@@ -52,6 +52,9 @@ unsigned long openedAt = 0;
 unsigned long lastPresencePoll = 0;
 unsigned long lastCardAt = 0;
 unsigned long lastStatusAt = 0;
+int lastSoundRequested = 0;
+int lastSoundSent = 0;
+const char* lastSoundEvent = "none";
 
 void setLock(bool open) {
     const int level = (open != LOCK_ACTIVE_LOW) ? HIGH : LOW;
@@ -68,11 +71,94 @@ void updateLock() {
     if (lockOpen && millis() - openedAt >= OPEN_MS) setLock(false);
 }
 
+const char* soundLabel(int track) {
+    switch (track) {
+        case 0: return "No sound";
+        case 1: return "Take umbrella";
+        case 2: return "Put umbrella into box";
+        case 3: return "Umbrella returned";
+        case 4: return "Card not registered";
+        case 5: return "No available umbrellas / error";
+        default: return "Unknown sound";
+    }
+}
+
 void playTrack(int track) {
-    if (track < 1 || track > 5) return;
-    Serial.printf("SOUND: /MP3/%04d.mp3\n", track);
-    if (mp3Ready) player.playMp3Folder(track);
-    else Serial.println("DFPlayer unavailable; sound skipped");
+    lastSoundRequested = track;
+    if (track == 0) {
+        Serial.println("SOUND: no playback command (sound=0)");
+        return;
+    }
+    if (track < 1 || track > 5) {
+        Serial.printf("SOUND INVALID: track=%d\n", track);
+        return;
+    }
+    Serial.printf("[%lu ms] SOUND REQUEST: /MP3/%04d.mp3 | %s | volume=%u\n",
+                  millis(), track, soundLabel(track), DGPLAYER_VOL);
+    if (!mp3Ready) {
+        lastSoundEvent = "skipped: DFPlayer unavailable";
+        Serial.println("SOUND SKIPPED: DFPlayer unavailable; check SD, power, RX/TX");
+        return;
+    }
+    player.playMp3Folder(track);
+    lastSoundSent = track;
+    lastSoundEvent = "play command sent";
+    Serial.printf("SOUND COMMAND SENT: /MP3/%04d.mp3 (not proof of audible playback)\n", track);
+}
+
+const char* playerErrorLabel(int error) {
+    switch (error) {
+        case Busy: return "SD card missing / player busy";
+        case Sleeping: return "Player sleeping";
+        case SerialWrongStack: return "Invalid UART packet";
+        case CheckSumNotMatch: return "UART checksum mismatch";
+        case FileIndexOut: return "Track index out of range";
+        case FileMismatch: return "File missing or does not match";
+        case Advertise: return "Advertisement command unavailable";
+        default: return "Unknown player error";
+    }
+}
+
+void handlePlayerEvents() {
+    if (!ENABLE_MP3 || !player.available()) return;
+    const uint8_t type = player.readType();
+    const int value = player.read();
+    switch (type) {
+        case DFPlayerPlayFinished:
+            lastSoundEvent = "device reported track finished";
+            // Device track index can differ from the /MP3/nnnn.mp3 filename.
+            Serial.printf("SOUND FINISHED: device_track=%d | last_sent=/MP3/%04d.mp3 | %s\n",
+                          value, lastSoundSent, soundLabel(lastSoundSent));
+            break;
+        case DFPlayerError:
+            lastSoundEvent = "player error";
+            Serial.printf("SOUND ERROR: code=%d | %s | last_sent=/MP3/%04d.mp3\n",
+                          value, playerErrorLabel(value), lastSoundSent);
+            break;
+        case TimeOut:
+            lastSoundEvent = "UART timeout";
+            Serial.println("SOUND ERROR: UART timeout; check DFPlayer power and RX/TX");
+            break;
+        case WrongStack:
+            lastSoundEvent = "invalid UART response";
+            Serial.println("SOUND ERROR: invalid UART response");
+            break;
+        case DFPlayerCardInserted:
+            lastSoundEvent = "SD inserted";
+            Serial.println("SOUND SD: inserted");
+            break;
+        case DFPlayerCardRemoved:
+            lastSoundEvent = "SD removed";
+            Serial.println("SOUND SD: removed");
+            break;
+        case DFPlayerCardOnline:
+            lastSoundEvent = "SD online";
+            Serial.println("SOUND SD: online");
+            break;
+        default:
+            Serial.printf("SOUND EVENT: type=%u value=%d\n", type, value);
+            break;
+    }
 }
 
 bool knownAction(const String& action) {
@@ -214,6 +300,8 @@ void scanCard() {
 }
 
 void printStatus() {
+    Serial.printf("SOUND STATUS: last_requested=%d last_sent=%d event=%s\n",
+                  lastSoundRequested, lastSoundSent, lastSoundEvent);
     Serial.printf("WiFi=%s RFID=%s DFPlayer=%s lock=%s wait_removal=%s reconcile=%s\n",
                   WiFi.status() == WL_CONNECTED ? "OK" : "OFFLINE",
                   rfidReady ? "OK" : "ERROR", mp3Ready ? "OK" : "OFF",
@@ -224,12 +312,13 @@ void printStatus() {
 void handleSerial() {
     while (Serial.available()) {
         const char command = Serial.read();
-        if (command == 'c') setLock(false);
+        if (command >= '1' && command <= '5') playTrack(command - '0');
+        else if (command == 'c') setLock(false);
         else if (command == 'r') {
             needsReconciliation = false;
             Serial.println("Operator cleared uncertainty; remove card and tap again");
         } else if (command == '?') {
-            Serial.println("c=close lock; r=resume after checking DB; ?=status");
+            Serial.println("1..5=test sound; c=close lock; r=resume after checking DB; ?=status");
             printStatus();
         }
     }
@@ -248,7 +337,11 @@ void setup() {
     if (ENABLE_MP3) {
         mp3Serial.begin(9600, SERIAL_8N1, DFPLAYER_RX, DFPLAYER_TX);
         mp3Ready = player.begin(mp3Serial);
-        if (mp3Ready) player.volume(DGPLAYER_VOL);
+        if (mp3Ready) {
+            player.volume(DGPLAYER_VOL);
+            Serial.printf("SOUND READY: volume=%u RX=%u TX=%u; send 1..5 to test\n",
+                          DGPLAYER_VOL, DFPLAYER_RX, DFPLAYER_TX);
+        }
         else Serial.println("DFPlayer not detected; check SD card, power and UART wiring");
     }
     WiFi.persistent(false);
@@ -259,9 +352,11 @@ void setup() {
 }
 
 void loop() {
+    handlePlayerEvents();
     updateLock();
     handleSerial();
     scanCard();
+    handlePlayerEvents();
     updateLock();
     if (millis() - lastStatusAt >= 5000) {
         lastStatusAt = millis();

@@ -147,5 +147,69 @@ class WroverRentLockTests(RentLockTests):
         self.assertIn("SPI.begin(RFID_SCK, RFID_MISO, RFID_MOSI, RFID_SS)", source)
 
 
+@unittest.skipUnless(shutil.which("g++"), "g++ required")
+class DevKitSoundTests(unittest.TestCase):
+    def test_sound_commands_and_device_events(self):
+        source = SKETCH.read_text()
+        harness = r'''
+#include <cassert>
+#include <string>
+#include <cstdint>
+#include <cstdio>
+#include <cstdarg>
+const bool ENABLE_MP3=true;
+const uint8_t DGPLAYER_VOL=30;
+bool mp3Ready=false;
+int lastSoundRequested=0,lastSoundSent=0;
+const char* lastSoundEvent="none";
+unsigned long millis(){return 100;}
+std::string logs;
+struct Logger {
+    void printf(const char* format,...) {char b[1024];va_list a;va_start(a,format);vsnprintf(b,sizeof(b),format,a);va_end(a);logs+=b;}
+    void println(const char* s){logs+=s;logs+='\n';}
+} Serial;
+enum {TimeOut,WrongStack,DFPlayerCardInserted,DFPlayerCardRemoved,DFPlayerCardOnline,DFPlayerPlayFinished,DFPlayerError};
+enum {Busy=1,Sleeping,SerialWrongStack,CheckSumNotMatch,FileIndexOut,FileMismatch,Advertise};
+struct Player {
+    int calls=0,last=0,value=0;uint8_t type=0;bool event=false;
+    void playMp3Folder(int track){++calls;last=track;}
+    bool available(){return event;}
+    uint8_t readType(){return type;}
+    int read(){event=false;return value;}
+} player;
+'''
+        harness += "\n".join(extract(source, t, n) for t, n in [
+            ("const char*", "soundLabel"), ("void", "playTrack"),
+            ("const char*", "playerErrorLabel"), ("void", "handlePlayerEvents"),
+        ])
+        harness += r'''
+int main(){
+    playTrack(1);assert(player.calls==0 && lastSoundSent==0);
+    assert(logs.find("SOUND SKIPPED")!=std::string::npos);
+    mp3Ready=true;logs.clear();playTrack(2);
+    assert(player.calls==1 && player.last==2 && lastSoundSent==2);
+    assert(logs.find("/MP3/0002.mp3")!=std::string::npos);
+    assert(logs.find("Put umbrella into box")!=std::string::npos);
+    assert(logs.find("volume=30")!=std::string::npos);
+    playTrack(0);playTrack(-1);playTrack(6);assert(player.calls==1);
+    player.event=true;player.type=DFPlayerPlayFinished;player.value=99;
+    logs.clear();handlePlayerEvents();
+    assert(logs.find("device_track=99")!=std::string::npos);
+    assert(logs.find("last_sent=/MP3/0002.mp3")!=std::string::npos);
+    assert(lastSoundSent==2 && player.calls==1);
+    player.event=true;player.type=DFPlayerError;player.value=FileMismatch;
+    logs.clear();handlePlayerEvents();assert(logs.find("File missing")!=std::string::npos);
+    player.event=true;player.type=TimeOut;
+    logs.clear();handlePlayerEvents();assert(logs.find("UART timeout")!=std::string::npos);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            cpp = pathlib.Path(tmp) / "sound.cpp"
+            binary = pathlib.Path(tmp) / "sound"
+            cpp.write_text(harness)
+            subprocess.run(["g++", "-std=c++11", str(cpp), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()
