@@ -18,7 +18,7 @@ urlpatterns = [
     # Старый (одним запросом) — для обратной совместимости
     path("api/rent/",           views.api_rent,              name="api_rent"),
 
-    # Возврат: пропуск создаёт сессию; зонт + session_token подтверждают её
+    # Выдача и возврат по пропуску; дополнительный маршрут метки зонта — для старого режима
     path("api/rent/card/",      views.api_rent_card,         name="api_rent_card"),
     path("api/rent/umbrella/",  views.api_rent_umbrella,     name="api_rent_umbrella"),
 

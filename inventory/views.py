@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import uuid
 
 from django.conf import settings
 from django.contrib import messages
@@ -149,10 +148,9 @@ def _api_json(payload: dict, *, status: int = 200) -> JsonResponse:
 #  СЕССИЯ: пропуск, затем метка зонта (возможен один считыватель)
 # =====================================================================
 
-@transaction.atomic
 def _api_rent_start_session(card_uid: str) -> JsonResponse:
     try:
-        user = UserTag.objects.select_for_update().get(pass_tag=card_uid)
+        user = UserTag.objects.get(pass_tag=card_uid)
     except UserTag.DoesNotExist:
         print(f"  ❌ карта {card_uid!r} не зарегистрирована")
         return _api_error(
@@ -168,7 +166,7 @@ def _api_rent_start_session(card_uid: str) -> JsonResponse:
     mode = "return" if has_umbrella else "take"
 
     RentSession.objects.filter(user=user).delete()
-    session = RentSession.objects.create(user=user, mode=mode)
+    RentSession.objects.create(user=user, mode=mode)
 
     if mode == "return":
         active = (
@@ -181,9 +179,7 @@ def _api_rent_start_session(card_uid: str) -> JsonResponse:
             "action": "wait_return",
             "open_door": True,
             "umbrella": umbrella_tag,
-            "session_token": str(session.token),
-            "expires_in": 120,
-            "message": "Приложите метку возвращаемого зонта",
+            "message": "Положите зонт в бокс",
         })
 
     free = _available_umbrellas_qs().count()
@@ -192,8 +188,6 @@ def _api_rent_start_session(card_uid: str) -> JsonResponse:
         "action": "ok",
         "open_door": False,
         "message": "Приложите зонт для выдачи",
-        "session_token": str(session.token),
-        "expires_in": 120,
     })
 
 
@@ -247,7 +241,10 @@ def _do_take(user: UserTag, umbrella: TrackedObject) -> JsonResponse:
 
 
 def _do_return(user: UserTag, umbrella: TrackedObject) -> JsonResponse:
-    """Подтверждение возврата после отдельного чтения метки зонта."""
+    """
+    Полное подтверждение возврата (используется через админку / shell / shell-команды).
+    В простом режиме (без RFID зонта) НЕ вызывается из api_rent.
+    """
     active = (
         Handout.objects.select_for_update()
         .filter(user=user, returned_at__isnull=True)
@@ -267,11 +264,10 @@ def _do_return(user: UserTag, umbrella: TrackedObject) -> JsonResponse:
             status=400,
         )
 
-    if not umbrella.home_cell_id:
-        return _api_error("У зонта не задана домашняя ячейка", error_code="home_cell_required", status=409)
     active.returned_at = timezone.now()
     active.save(update_fields=["returned_at"])
-    umbrella.cell = umbrella.home_cell
+    if umbrella.home_cell_id:
+        umbrella.cell = umbrella.home_cell
     umbrella.save(update_fields=["cell"])
 
     print(f"  ✅ ВОЗВРАТ {umbrella.irf_tag}")
@@ -291,42 +287,34 @@ def _complete_rent_for_user(user: UserTag, umbrella: TrackedObject) -> JsonRespo
     return _do_take(user, umbrella)
 
 
-def _api_rent_umbrella_step(umbr_uid: str, session_token: str = "") -> JsonResponse:
-    """Шаг 2 привязан к конкретному пропуску, а не последней сессии в БД."""
-    try:
-        token = uuid.UUID(str(session_token))
-    except (ValueError, TypeError, AttributeError):
-        return _api_error("Сначала приложите пропуск", error_code="session_required", status=400)
+def _api_rent_umbrella_step(umbr_uid: str) -> JsonResponse:
+    """Шаг 2 при работе со вторым RFID — не используется без зонтового считывателя."""
+    umbrella = _get_umbrella_by_tag(umbr_uid)
+    if not umbrella:
+        return _api_error(
+            "Зонт не зарегистрирован",
+            error_code="umbrella_not_found",
+            status=404,
+        )
+
+    cutoff = timezone.now() - timezone.timedelta(seconds=120)
+    RentSession.objects.filter(created_at__lt=cutoff).delete()
 
     with transaction.atomic():
-        candidate = RentSession.objects.filter(token=token).first()
-        if not candidate:
-            return _api_error("Снова приложите пропуск", error_code="session_expired", status=409,
-                              return_session_expired=True)
-        # Same lock order as the card endpoint: user, then session/handout.
-        user = UserTag.objects.select_for_update().get(pk=candidate.user_id)
-        session = RentSession.objects.select_for_update().filter(pk=candidate.pk, token=token).first()
-        cutoff = timezone.now() - timezone.timedelta(seconds=120)
-        if not session or session.created_at < cutoff:
-            if session:
-                session.delete()
-            return _api_error("Время ожидания истекло: приложите пропуск", error_code="session_expired",
-                              status=409, return_session_expired=True)
-        if re.sub(r"\s+", "", umbr_uid).upper() == re.sub(r"\s+", "", user.pass_tag).upper():
-            return _api_error("Приложите метку зонта, а не пропуск", error_code="umbrella_tag_required", status=400)
-        umbrella = _get_umbrella_by_tag(umbr_uid)
-        if not umbrella:
-            return _api_error("Зонт не зарегистрирован", error_code="umbrella_not_found", status=404)
-        if session.mode == "return":
-            response = _do_return(user, umbrella)
-        elif session.mode == "take":
-            response = _do_take(user, umbrella)
-        else:
-            return _api_error("unknown mode", error_code="unknown_mode", status=400)
-        # A wrong tag must not consume the valid return session.
-        if response.status_code == 200:
-            session.delete()
-        return response
+        session = (
+            RentSession.objects.select_for_update()
+            .order_by("-created_at")
+            .select_related("user")
+            .first()
+        )
+        if not session:
+            return _api_error(
+                "Сначала приложите карту",
+                error_code="need_card_first",
+                status=400,
+            )
+        RentSession.objects.filter(pk=session.pk).delete()
+        return _complete_rent_for_user(session.user, umbrella)
 
 
 # =====================================================================
@@ -336,7 +324,7 @@ def _api_rent_umbrella_step(umbr_uid: str, session_token: str = "") -> JsonRespo
 @csrf_exempt
 @require_POST
 def api_rent(request: HttpRequest) -> JsonResponse:
-    """Выдача по пропуску; возврат — пропуск, затем RFID выданного зонта."""
+    """Выдача и возврат по пропуску, без обязательного сканирования зонта."""
     expected_token = getattr(settings, "ARDUINO_TOKEN", None)
     if expected_token and request.headers.get("X-Device-Token") != expected_token:
         return _api_error("unauthorized", error_code="unauthorized", status=401)
@@ -354,7 +342,7 @@ def api_rent(request: HttpRequest) -> JsonResponse:
     # Если пришла только метка зонта (без карты) — старый двухэтапный режим
     if not card_uid and umbr_uid:
         print(f"[api_rent] только зонт {umbr_uid!r}")
-        return _api_rent_umbrella_step(umbr_uid, data.get("session_token", ""))
+        return _api_rent_umbrella_step(umbr_uid)
 
     if not card_uid:
         return _api_error("card uid required", error_code="card_required", status=400)
@@ -381,9 +369,26 @@ def api_rent(request: HttpRequest) -> JsonResponse:
             .first()
         )
 
-        # Пропуск только открывает ожидание. Не меняем ни аренду, ни ячейку.
+        # 🎯 У ЮЗЕРА ЕСТЬ ЗОНТ → ЗАКРЫВАЕМ ВЫДАЧУ + просим положить
         if active:
-            return _api_rent_start_session(card_uid)
+            umbrella = active.object
+
+            active.returned_at = timezone.now()
+            active.save(update_fields=["returned_at"])
+
+            if umbrella.home_cell_id:
+                umbrella.cell = umbrella.home_cell
+            umbrella.save(update_fields=["cell"])
+
+            print(f"  ✅ ВОЗВРАТ {umbrella.irf_tag} → закрыт в БД")
+
+            return _api_json({
+                "action": "wait_return",      # sound 2 «Положите зонт в бокс»
+                "open_door": True,
+                "umbrella": umbrella.irf_tag,
+                "user": str(user),
+                "message": "Положите зонт в бокс",
+            })
 
         # Если в запросе явно пришла метка зонта (второй RFID) — старый сценарий
         if umbr_uid:
@@ -433,9 +438,7 @@ def api_rent_umbrella(request: HttpRequest) -> JsonResponse:
 
     try:
         data = json.loads(request.body.decode("utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError
-    except (ValueError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return _api_error("invalid json", error_code="invalid_json", status=400)
 
     _, umbrella_uid = _parse_rent_ids(data)
@@ -444,7 +447,42 @@ def api_rent_umbrella(request: HttpRequest) -> JsonResponse:
     if not umbrella_uid:
         return _api_error("umbrella uid required", error_code="umbrella_required", status=400)
 
-    return _api_rent_umbrella_step(umbrella_uid, data.get("session_token", ""))
+    print(f"[api_rent_umbrella] umbrella={umbrella_uid!r}")
+
+    umbrella = _get_umbrella_by_tag(umbrella_uid)
+    if not umbrella:
+        return _api_error(
+            "Зонт не зарегистрирован",
+            error_code="umbrella_not_found",
+            status=404,
+        )
+
+    cutoff = timezone.now() - timezone.timedelta(seconds=120)
+    RentSession.objects.filter(created_at__lt=cutoff).delete()
+
+    with transaction.atomic():
+        session = (
+            RentSession.objects.select_for_update()
+            .order_by("-created_at")
+            .select_related("user")
+            .first()
+        )
+        if not session:
+            return _api_error(
+                "Сначала приложите карту",
+                error_code="need_card_first",
+                status=400,
+            )
+
+        user = session.user
+        RentSession.objects.filter(pk=session.pk).delete()
+
+        if session.mode == "take":
+            return _do_take(user, umbrella)
+        elif session.mode == "return":
+            return _do_return(user, umbrella)
+        else:
+            return _api_error("unknown mode", error_code="unknown_mode", status=400)
 
 
 # =====================================================================
