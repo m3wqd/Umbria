@@ -10,13 +10,12 @@
  *   ЛОГИКА РАБОТЫ:
  *   1. Читает RFID и сверяет UID с базой на сервере до запуска.
  *   2. Сама запускает и останавливает ТЭН и кулер.
- *   3. Сушит до 40% влажности с контролем температуры и таймаута.
+ *   3. Запуск при H > 45%, остановка при T > 45 C или H <= 45%.
  *   4. Передаёт температуру и is_drying; принимает ручной запрос остановки.
  *
  *   КОМАНДЫ ЧЕРЕЗ SERIAL (115200):
  *     s  = ручной старт сушки
  *     x  = ручная остановка
- *     t  = тест реле
  *     h  = имитация влажности 80%
  *     l  = имитация влажности 30%
  *     r  = сброс UID
@@ -37,12 +36,12 @@
 // ╚═══════════════════════════════════════════════════════╝
 
 // ─── Wi-Fi ────────────────────────────────────────────────
-const char* WIFI_SSID     = "Wtf1234";
-const char* WIFI_PASSWORD = "12121212";
+const char* WIFI_SSID     = "ваш_WiFi_SSID";
+const char* WIFI_PASSWORD = "ваш_пароль";
 
 // ─── Сервер Django ────────────────────────────────────────
-const char* DRYER_URL     = "http://83.141.95.60:8000/api/dryer/";
-const char* RFID_CHECK_URL = "http://83.141.95.60:8000/api/dryer/check/";
+const char* DRYER_URL     = "http://193.233.217.190/api/dryer/";
+const char* RFID_CHECK_URL = "http://193.233.217.190/api/dryer/check/";
 const char* DEVICE_TOKEN  = "BMSTU2026";
 
 // ╔═══════════════════════════════════════════════════════╗
@@ -74,16 +73,48 @@ const char* DEVICE_TOKEN  = "BMSTU2026";
 #define RELAY_HEATER  5    // D1 — ТЭН 220В
 #define RELAY_FAN     15   // D8 — Кулер 12В
 
+// false: реле включается HIGH; true: реле включается LOW.
+// Настройте отдельно под каждый физический модуль.
+const bool HEATER_ACTIVE_LOW = false;
+const bool FAN_ACTIVE_LOW = false;
+bool heaterOn = false;
+bool fanOn = false;
+
+void setHeater(bool on) {
+    bool changed = heaterOn != on;
+    heaterOn = on;
+    int level = (on != HEATER_ACTIVE_LOW) ? HIGH : LOW;
+    digitalWrite(RELAY_HEATER, level);
+    if (changed) {
+        Serial.printf("[%lu ms] RELAY HEATER -> %s | GPIO%d=%s | active_low=%s\n",
+                      millis(), on ? "ON" : "OFF", RELAY_HEATER,
+                      level == HIGH ? "HIGH" : "LOW", HEATER_ACTIVE_LOW ? "yes" : "no");
+    }
+}
+
+void setFan(bool on) {
+    bool changed = fanOn != on;
+    fanOn = on;
+    int level = (on != FAN_ACTIVE_LOW) ? HIGH : LOW;
+    digitalWrite(RELAY_FAN, level);
+    if (changed) {
+        Serial.printf("[%lu ms] RELAY FAN -> %s | GPIO%d=%s | active_low=%s\n",
+                      millis(), on ? "ON" : "OFF", RELAY_FAN,
+                      level == HIGH ? "HIGH" : "LOW", FAN_ACTIVE_LOW ? "yes" : "no");
+    }
+}
+
 // ╔═══════════════════════════════════════════════════════╗
 // ║              ПАРАМЕТРЫ СУШКИ                          ║
 // ╚═══════════════════════════════════════════════════════╝
 
-const float HUMIDITY_WET = 65.0;      // % → мокрый зонт
-const float HUMIDITY_DRY = 40.0;      // % → зонт высох
+const float HUMIDITY_WET = 45.0;      // % → мокрый зонт
+const float HUMIDITY_DRY = 45.0;      // % → зонт высох
 const float MAX_TEMP     = 45.0;      // °C → защита от перегрева
 
 const unsigned long DRYING_TIMEOUT       = 30UL * 60UL * 1000UL;  // 30 минут макс
 const unsigned long COOLDOWN_SECONDS     = 60;                     // остывание после сушки
+const unsigned long RELAY_DEBUG_INTERVAL = 2000;                   // лог состояния реле
 const unsigned long SENSOR_READ_INTERVAL = 2000;                   // чтение DHT11
 const unsigned long CONTROL_POLL_INTERVAL = 2000;                 // получение запроса остановки при сушке
 const unsigned long STATUS_SEND_INTERVAL = 15000;                  // отправка статуса
@@ -112,8 +143,19 @@ unsigned long dryingStartTime  = 0;
 unsigned long lastSensorRead   = 0;
 unsigned long lastWiFiRetry    = 0;
 unsigned long lastStatusSend   = 0;
-unsigned long lastReportedTime = 0;
+unsigned long lastRelayDebug   = 0;
 String  lastRfidUID = "";
+
+// ON/OFF — команда реле, GPIO — считанный уровень вывода, не обратная связь контактов.
+void logRelayStatus() {
+    Serial.printf("[%lu ms] RELAYS mode=%s | heater=%s GPIO%d=%s | fan=%s GPIO%d=%s | T=%.1f C H=%.1f%% sensor=%s\n",
+                  millis(), isCooling ? "COOLING" : (isDrying ? "DRYING" : "IDLE"),
+                  heaterOn ? "ON" : "OFF", RELAY_HEATER,
+                  digitalRead(RELAY_HEATER) == HIGH ? "HIGH" : "LOW",
+                  fanOn ? "ON" : "OFF", RELAY_FAN,
+                  digitalRead(RELAY_FAN) == HIGH ? "HIGH" : "LOW",
+                  temp, humidity, sensorValid ? "OK" : "ERROR");
+}
 
 void connectToWiFi();
 void readSensors();
@@ -141,8 +183,8 @@ void setup() {
     Serial.println("==========================================\n");
 
     // Пины реле (изначально ВЫКЛ)
-    digitalWrite(RELAY_HEATER, LOW);
-    digitalWrite(RELAY_FAN, LOW);
+    setHeater(false);
+    setFan(false);
     pinMode(RELAY_HEATER, OUTPUT);
     pinMode(RELAY_FAN, OUTPUT);
 
@@ -167,12 +209,13 @@ void setup() {
     // Первое чтение датчиков
     delay(1500);
     readSensors();
+    logRelayStatus();
 
     Serial.println("\n===========================================");
     Serial.println("System ready");
     Serial.println("Waiting for RFID tag");
     Serial.println("===========================================");
-    Serial.println("Serial commands: s x t h l r ?\n");
+    Serial.println("Serial commands: s x h l r ?\n");
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -193,13 +236,25 @@ void loop() {
 
     // Управление работает и при отсутствии сервера/Wi-Fi.
     if (isCooling) {
-        if (millis() - coolingStartTime >= COOLDOWN_SECONDS * 1000UL) {
+        if (!sensorValid || temp > MAX_TEMP) {
+            interruptDrying();
+        } else if (millis() - coolingStartTime >= COOLDOWN_SECONDS * 1000UL) {
             finishDrying();
         }
     } else if (isDrying) {
         manageDrying();
     } else {
+        setHeater(false);
+        setFan(false);
         checkRFID();
+        // Подтверждённый зонт может намокнуть после первого чтения метки.
+        if (umbrellaVerified) startDrying();
+    }
+
+    // Во время сушки и остывания показываем состояние каждые 2 секунды.
+    if ((isDrying || heaterOn || fanOn) && millis() - lastRelayDebug >= RELAY_DEBUG_INTERVAL) {
+        logRelayStatus();
+        lastRelayDebug = millis();
     }
 
     // Периодический статус
@@ -294,6 +349,8 @@ void checkRFID() {
 
     if (!sensorValid) {
         Serial.println("Sensor error; start blocked");
+    } else if (temp > MAX_TEMP) {
+        Serial.println("Temperature above 45 C; start blocked");
     } else if (humidity > HUMIDITY_WET) {
         Serial.println("Umbrella wet; starting drying");
         startDrying();
@@ -311,14 +368,14 @@ void checkRFID() {
 //                    ЗАПУСК СУШКИ
 // ═══════════════════════════════════════════════════════════
 void startDrying() {
-    if (!sensorValid || !umbrellaVerified || currentUmbrellaID.length() == 0) return;
+    if (isDrying || !sensorValid || !umbrellaVerified ||
+        currentUmbrellaID.length() == 0 || humidity <= HUMIDITY_WET || temp > MAX_TEMP) return;
     wasInterrupted = false;
     isDrying = true;
     dryingStartTime = millis();
-    lastReportedTime = 0;
 
-    digitalWrite(RELAY_HEATER, temp < MAX_TEMP ? HIGH : LOW);
-    digitalWrite(RELAY_FAN, HIGH);
+    setHeater(true);
+    setFan(true);
 
     Serial.println("\nDRYING STARTED");
     Serial.println("Heater: controlled locally");
@@ -334,21 +391,17 @@ void manageDrying() {
     unsigned long dryingTime = (millis() - dryingStartTime) / 1000;
 
     if (!sensorValid) {
+        Serial.println("Sensor error; both relays OFF");
         stopDrying(false);
         return;
     }
 
-    // Защита от перегрева
-    if (temp >= MAX_TEMP) {
-        if (digitalRead(RELAY_HEATER) == HIGH) {
-            Serial.println("Temperature limit reached; heater OFF");
-            digitalWrite(RELAY_HEATER, LOW);
-        }
-    } else if (temp <= MAX_TEMP - 3 &&
-               digitalRead(RELAY_HEATER) == LOW &&
-               humidity > HUMIDITY_DRY) {
-        Serial.println("Temperature normal; heater ON");
-        digitalWrite(RELAY_HEATER, HIGH);
+    // Превышение 45 C прерывает цикл, оба реле выключаются.
+    // Повторный запуск требует нового подтверждения RFID.
+    if (temp > MAX_TEMP) {
+        Serial.println("Temperature above 45 C; DRYING STOPPED");
+        interruptDrying();
+        return;
     }
 
     // Зонт высох
@@ -369,22 +422,17 @@ void manageDrying() {
         return;
     }
 
-    // Лог каждые 10 сек
-    if (dryingTime % 10 == 0 && dryingTime > 0 && dryingTime != lastReportedTime) {
-        lastReportedTime = dryingTime;
-        Serial.printf("DRYING %lus | T=%.1f C | H=%.1f%% | heater=%s\n",
-                      dryingTime, temp, humidity,
-                      digitalRead(RELAY_HEATER) ? "ON" : "OFF");
-    }
+
 }
 
 // ═══════════════════════════════════════════════════════════
 //                  ОСТАНОВКА СУШКИ
 // ═══════════════════════════════════════════════════════════
 void stopDrying(bool success) {
-    digitalWrite(RELAY_HEATER, LOW);
+    setHeater(false);
     if (success) {
         // Неблокирующее остывание: датчики и телеметрия продолжают работать.
+        Serial.println("COOLING: heater OFF, fan ON for 60 s");
         isCooling = true;
         coolingStartTime = millis();
         sendStatus();
@@ -403,14 +451,14 @@ void interruptDrying() {
 }
 
 void finishDrying() {
-    digitalWrite(RELAY_HEATER, LOW);
-    digitalWrite(RELAY_FAN, LOW);
+    setHeater(false);
+    setFan(false);
     isDrying = false;
     isCooling = false;
+    logRelayStatus();
     sendStatus();
     currentUmbrellaID = "";
     umbrellaVerified = false;
-    lastReportedTime = 0;
     lastRfidUID = "";
 }
 
@@ -516,16 +564,6 @@ void handleSerialCommands() {
             }
             break;
 
-        case 't':
-            Serial.println("\nRELAY TEST (3 s each):");
-            Serial.print("Heater... ");
-            digitalWrite(RELAY_HEATER, HIGH); delay(3000); digitalWrite(RELAY_HEATER, LOW);
-            Serial.println("OFF");
-            Serial.print("Fan... ");
-            digitalWrite(RELAY_FAN, HIGH); delay(3000); digitalWrite(RELAY_FAN, LOW);
-            Serial.println("OFF");
-            break;
-
         case 'h':
             humidity = 80.0;
             Serial.println("\nSimulate H=80% (wet)");
@@ -545,7 +583,6 @@ void handleSerialCommands() {
             Serial.println("\n=======================================");
             Serial.println("s - manual start");
             Serial.println("x - manual stop");
-            Serial.println("t - relay test");
             Serial.println("h - simulate 80% humidity");
             Serial.println("l - simulate 30% humidity");
             Serial.println("r - reset UID");
