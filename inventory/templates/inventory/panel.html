@@ -547,8 +547,8 @@
                                 <th>Ячейка</th>
                                 <th>Домашняя</th>
                                 <th>Статус</th>
-                                <th>Влажность</th>
-                                <th>Температура</th>
+                                <th title="Для зонтов в ячейках — показания общего датчика сушилки">Влажность</th>
+                                <th title="Для зонтов в ячейках — показания общего датчика сушилки">Температура</th>
                             </tr>
                         </thead>
                         <tbody id="objects-body">
@@ -567,8 +567,8 @@
                                             <span class="tag tag-out">на руках</span>
                                         {% endif %}
                                     </td>
-                                    <td>{% if o.last_humidity is not None %}{{ o.last_humidity }}%{% else %}—{% endif %}</td>
-                                    <td>{% if o.last_temp is not None %}{{ o.last_temp }} °C{% else %}—{% endif %}</td>
+                                    <td>{% if o.display_humidity is not None %}{{ o.display_humidity }}%{% else %}—{% endif %}</td>
+                                    <td>{% if o.display_temp is not None %}{{ o.display_temp }} °C{% else %}—{% endif %}</td>
                                 </tr>
                             {% empty %}
                                 <tr class="empty"><td colspan="7">Зонты не добавлены</td></tr>

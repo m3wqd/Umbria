@@ -228,3 +228,46 @@ class DryerTelemetryTests(TestCase):
         self.umbrella.refresh_from_db()
         self.assertFalse(self.umbrella.is_drying)
         self.assertIsNone(self.umbrella.last_dried_at)
+
+    def test_table_shows_shared_sensor_readings_without_umbrella_uid(self):
+        from django.contrib.auth import get_user_model
+        self.umbrella.irf_tag = "09 FE 0C B4"
+        self.umbrella.save()
+        self.send(temp=24.5, humidity=67, is_drying=False)
+        row = self.client.get(reverse("inventory:api_objects")).json()["objects"][0]
+        self.assertEqual(row["irf_tag"], "09 FE 0C B4")
+        self.assertEqual(row["status_code"], "ok")
+        self.assertEqual(row["temp"], 24.5)
+        self.assertEqual(row["humidity"], 67)
+        staff = get_user_model().objects.create_user(username="table-operator", is_staff=True)
+        self.client.force_login(staff)
+        response = self.client.get(reverse("inventory:panel"))
+        self.assertEqual(response.context["objects"][0].display_temp, 24.5)
+        self.assertContains(response, "67,0%")
+        self.assertContains(response, "24,5 °C")
+        # Следующая телеметрия попадает в автоматически обновляемую таблицу.
+        self.send(temp=25, humidity=66, is_drying=False)
+        row = self.client.get(reverse("inventory:api_objects")).json()["objects"][0]
+        self.assertEqual(row["temp"], 25)
+        self.assertEqual(row["humidity"], 66)
+
+    def test_shared_readings_preserve_zero_and_do_not_overwrite_issued_umbrella(self):
+        self.umbrella.last_temp = 18
+        self.umbrella.last_humidity = 50
+        self.umbrella.save()
+        issued = TrackedObject.objects.create(irf_tag="ISSUED", last_temp=19, last_humidity=45)
+        self.send(temp=0, humidity=0, is_drying=False)
+        rows = {row["irf_tag"]: row for row in self.client.get(reverse("inventory:api_objects")).json()["objects"]}
+        self.assertEqual(rows[self.umbrella.irf_tag]["temp"], 0)
+        self.assertEqual(rows[self.umbrella.irf_tag]["humidity"], 0)
+        self.assertEqual(rows[issued.irf_tag]["temp"], 19)
+        self.assertEqual(rows[issued.irf_tag]["humidity"], 45)
+
+    def test_table_preserves_individual_readings_when_shared_data_is_unavailable(self):
+        self.umbrella.last_temp = 22
+        self.umbrella.last_humidity = 60
+        self.umbrella.save()
+        row = self.client.get(reverse("inventory:api_objects")).json()["objects"][0]
+        self.assertEqual(row["temp"], 22)
+        self.assertEqual(row["humidity"], 60)
+        self.assertFalse(DryerStatus.objects.exists())

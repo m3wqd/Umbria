@@ -50,6 +50,17 @@ def _available_umbrellas_qs():
     )
 
 
+def _umbrella_sensor_readings(obj: TrackedObject, dryer: DryerStatus | None):
+    """Зонты в стойке используют общий датчик единственной сушилки."""
+    humidity, temp = obj.last_humidity, obj.last_temp
+    if obj.cell_id and dryer and dryer.last_raw:
+        if dryer.last_humidity is not None:
+            humidity = dryer.last_humidity
+        if dryer.last_temp is not None:
+            temp = dryer.last_temp
+    return humidity, temp
+
+
 # =====================================================================
 #  ОТВЕТ ДЛЯ ESP32 (action + sound + open_door)
 # =====================================================================
@@ -589,6 +600,9 @@ def panel(request: HttpRequest) -> HttpResponse:
         return redirect("inventory:panel")
 
     objects = TrackedObject.objects.select_related("cell", "home_cell").order_by("irf_tag")
+    dryer = DryerStatus.objects.filter(pk=1).first()
+    for obj in objects:
+        obj.display_humidity, obj.display_temp = _umbrella_sensor_readings(obj, dryer)
     active_handouts = (
         Handout.objects.select_related("object", "user")
         .filter(returned_at__isnull=True).order_by("-issued_at")
@@ -634,6 +648,7 @@ def api_active_handouts(request: HttpRequest) -> JsonResponse:
 @require_GET
 def api_objects(request: HttpRequest) -> JsonResponse:
     objects = TrackedObject.objects.select_related("cell", "home_cell").order_by("irf_tag")
+    dryer = DryerStatus.objects.filter(pk=1).first()
     data = []
     for o in objects:
         if o.is_drying:
@@ -643,6 +658,7 @@ def api_objects(request: HttpRequest) -> JsonResponse:
         else:
             status_code, status_label = "out", "на руках"
 
+        humidity, temp = _umbrella_sensor_readings(o, dryer)
         data.append({
             "irf_tag":      o.irf_tag,
             "name":         o.name or "",
@@ -650,8 +666,8 @@ def api_objects(request: HttpRequest) -> JsonResponse:
             "home_cell":    o.home_cell.cell_code if o.home_cell else "",
             "status_code":  status_code,
             "status_label": status_label,
-            "humidity":     o.last_humidity,
-            "temp":         o.last_temp,
+            "humidity":     humidity,
+            "temp":         temp,
         })
     return JsonResponse({"objects": data})
 
