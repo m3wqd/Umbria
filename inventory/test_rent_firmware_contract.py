@@ -60,6 +60,7 @@ class Esp32RentContractTests(TestCase):
     def test_unknown_card_does_not_issue_or_open_lock(self):
         response = self.scan(card="00 00 00 00")
         self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.json()["error_code"], "card_not_registered")
         self.assertEqual(response.json()["sound"], 4)
         self.assertEqual(response.json()["action"], "error")
         self.assertIs(response.json()["open_door"], False)
@@ -116,7 +117,9 @@ class Esp32RentContractTests(TestCase):
     def test_wrong_umbrella_does_not_consume_session_or_close_rental(self):
         token = self.checkout()
         TrackedObject.objects.create(irf_tag="OTHER", cell=self.cell)
-        self.assertEqual(self.confirm(token, "OTHER").status_code, 400)
+        rejected = self.confirm(token, "OTHER")
+        self.assertEqual(rejected.status_code, 400)
+        self.assertEqual(rejected.json()["error_code"], "wrong_umbrella")
         self.assertEqual(self.confirm(token, "UNKNOWN").status_code, 404)
         self.assertTrue(RentSession.objects.filter(token=token).exists())
         self.assertTrue(Handout.objects.filter(returned_at__isnull=True).exists())

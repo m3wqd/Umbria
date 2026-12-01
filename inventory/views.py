@@ -93,7 +93,6 @@ def _rent_response(payload: dict, *, status: int = 200) -> JsonResponse:
         payload["action"] = "ok"
 
     payload.pop("available", None)
-    payload.pop("error_code", None)
 
     SOUND_MAP = {
         "take":        1,
@@ -133,6 +132,7 @@ def _api_error(
 ) -> JsonResponse:
     payload = {
         "action": "error",
+        "error_code": error_code,
         "open_door": open_door,
         "message": message,
         "sound": sound,
