@@ -13,8 +13,8 @@
 #include <DFRobotDFPlayerMini.h>
 
 // Configure before upload. No trailing slash in SERVER_URL.
-const char* WIFI_SSID = "YOUR_WIFI";
-const char* WIFI_PASSWORD = "YOUR_PASSWORD";
+const char* WIFI_SSID = "mewqd";
+const char* WIFI_PASSWORD = "tesper12";
 const char* SERVER_URL = "http://83.141.95.60:8000";
 const char* DEVICE_TOKEN = "BMSTU2026";
 
