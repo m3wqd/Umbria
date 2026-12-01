@@ -145,6 +145,13 @@ class DryerTelemetryTests(TestCase):
         self.umbrella.refresh_from_db()
         self.assertFalse(self.umbrella.needs_drying)
         self.assertFalse(self.umbrella.is_drying)
+        self.assertIsNone(self.umbrella.cell)
+        token = response.json()["session_token"]
+        response = self.client.post(reverse("inventory:api_rent_umbrella"),
+            {"umbrella": self.umbrella.irf_tag, "session_token": token},
+            content_type="application/json", HTTP_X_DEVICE_TOKEN="test-device")
+        self.assertEqual(response.status_code, 200)
+        self.umbrella.refresh_from_db()
         self.assertEqual(self.umbrella.cell, self.cell)
 
     def request_stop(self):

@@ -41,6 +41,7 @@ int pinLevel=HIGH;
 unsigned long millis(){return now;}
 void digitalWrite(int,int level){pinLevel=level;}
 struct Logger{template<typename... T> void printf(T...){} template<typename... T> void println(T...){} } Serial;
+void clearReturnSession() {}
 '''
         pin = re.search(r"constexpr uint8_t (RELAY_PIN|LOCK_PIN) = (\d+);", source)
         self.assertIsNotNone(pin)
@@ -78,6 +79,33 @@ int main(){
             subprocess.run([str(binary)], check=True)
 
 
+    def test_pending_return_expires_and_can_be_cleared(self):
+        source = self.sketch.read_text()
+        harness = r'''
+#include <cassert>
+#include <string>
+using String=std::string;
+bool awaitingUmbrella=true;
+String returnSessionToken="token";
+unsigned long now=1000,returnStartedAt=1000,returnTimeoutMs=120000;
+unsigned long millis(){return now;}
+struct Logger{template<typename... T> void println(T...){} } Serial;
+'''
+        harness += extract(source, "void", "clearReturnSession") + extract(source, "void", "expireReturnSession")
+        harness += r'''
+int main(){
+    now=120999;expireReturnSession();assert(awaitingUmbrella && returnSessionToken=="token");
+    now=121000;expireReturnSession();assert(!awaitingUmbrella && returnSessionToken.empty());
+    awaitingUmbrella=true;returnSessionToken="new";clearReturnSession();assert(!awaitingUmbrella && returnSessionToken.empty());
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            cpp = pathlib.Path(tmp) / "return_timeout.cpp"
+            binary = pathlib.Path(tmp) / "return_timeout"
+            cpp.write_text(harness)
+            subprocess.run(["g++", "-std=c++11", str(cpp), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
+
     def test_held_card_is_submitted_once_until_removed(self):
         source = self.sketch.read_text()
         harness = r'''
@@ -90,7 +118,7 @@ unsigned long now=10000,lastPresencePoll=0,lastCardAt=0;
 const unsigned long PRESENCE_POLL_MS=150,CARD_COOLDOWN_MS=5000;
 const uint8_t ABSENT_SAMPLES=4;
 unsigned long millis(){return now;}
-bool waitingForRemoval=false,lockOpen=false,needsReconciliation=false,rfidReady=true;
+bool waitingForRemoval=false,lockOpen=false,needsReconciliation=false,rfidReady=true,awaitingUmbrella=false;
 uint8_t absentSamples=0;
 String lastUid;
 int requests=0;
@@ -150,7 +178,7 @@ void delay(unsigned long ms){now+=ms;}
 const int RFID_RST=22,OUTPUT=1,LOW=0,HIGH=1;
 void pinMode(int,int){}
 void digitalWrite(int,int){}
-bool waitingForRemoval=false,lockOpen=false,needsReconciliation=false,rfidReady=true;
+bool waitingForRemoval=false,lockOpen=false,needsReconciliation=false,rfidReady=true,awaitingUmbrella=false;
 uint8_t absentSamples=0,readerErrors=0;
 String lastUid;
 int requests=0;
@@ -167,8 +195,9 @@ struct MFRC522 {
     void PICC_HaltA(){}
     void PCD_StopCrypto1(){}
 } rfid;
-String readUid(){return "93 94 31 30";}
-void rentByCard(const String& uid){assert(uid=="93 94 31 30");++requests;}
+String simulatedUid="93 94 31 30";
+String readUid(){return simulatedUid;}
+void rentByCard(const String&){++requests;}
 '''
         harness += "\n".join(extract(source, "void", n) for n in ["initRfid", "readerError", "scanCard"])
         harness += r'''
@@ -189,6 +218,8 @@ int main(){
     rfid.responsive=true;now+=READER_RETRY_MS;scanCard();assert(rfidReady && rfid.initializations==before+1);
     assert(waitingForRemoval && requests==3);
     remove();now+=5000;rfid.present=true;poll(1);assert(requests==4);
+    remove();simulatedUid="09 FE 0C B4";lockOpen=true;awaitingUmbrella=true;rfid.present=true;poll(1);
+    assert(requests==5 && waitingForRemoval);poll(10);assert(requests==5);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

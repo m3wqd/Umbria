@@ -1,3 +1,5 @@
+import uuid
+
 from django.db import models
 
 
@@ -204,8 +206,9 @@ class DryerStatus(models.Model):
 class RentSession(models.Model):
     """
     Временная сессия: клиент приложил карту и ждём зонт.
-    Живёт 30 секунд, потом протухает.
+    Живёт 120 секунд, потом протухает.
     """
+    token = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
     user = models.ForeignKey(UserTag, on_delete=models.CASCADE, verbose_name="Клиент")
     mode = models.CharField(max_length=10, verbose_name="Режим",
                             help_text="take (ожидается выдача) / return (ожидается возврат)")

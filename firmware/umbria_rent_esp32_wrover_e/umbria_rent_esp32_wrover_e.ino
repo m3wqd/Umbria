@@ -52,6 +52,23 @@ bool lockOpen = false;
 bool rfidReady = false;
 bool waitingForRemoval = false;
 bool needsReconciliation = false;
+bool awaitingUmbrella = false;
+String returnSessionToken;
+unsigned long returnStartedAt = 0;
+unsigned long returnTimeoutMs = 120000;
+
+void clearReturnSession() {
+    awaitingUmbrella = false;
+    returnSessionToken = "";
+}
+
+void expireReturnSession() {
+    if (awaitingUmbrella && millis() - returnStartedAt >= returnTimeoutMs) {
+        clearReturnSession();
+        Serial.println("RETURN TIMEOUT: rental stays active; scan pass card again");
+    }
+}
+
 uint8_t absentSamples = 0;
 uint8_t readerErrors = 0;
 unsigned long lastReaderInit = 0;
@@ -96,35 +113,41 @@ bool canUnlock(int httpCode, const String& action, bool serverOpen) {
 void markUncertain(const char* reason) {
     setLock(false);
     needsReconciliation = true;
+    clearReturnSession();
     Serial.printf("RESULT UNCERTAIN: %s\n", reason);
     Serial.println("No automatic retry: check active rentals in panel, then send r via Serial");
 }
 
 void rentByCard(const String& uid) {
-    if (needsReconciliation || lockOpen) return;
+    expireReturnSession();
+    if (needsReconciliation || (lockOpen && !awaitingUmbrella)) return;
     if (WiFi.status() != WL_CONNECTED) {
         Serial.println("OFFLINE: card not sent; lock stays CLOSED; tap again after reconnect");
         return;
     }
-    StaticJsonDocument<256> request;
-    request["card"] = uid;
-    // Current API uses true to select a free umbrella from the database.
-    // Without this flag it enters a second-reader session instead of issuing.
-    // This is database-based operation, not a claim of physical sensor feedback.
-    request["box_has_umbrella"] = true;
+    StaticJsonDocument<384> request;
+    const bool confirmingReturn = awaitingUmbrella;
+    const char* path = confirmingReturn ? "/api/rent/umbrella/" : "/api/rent/card/";
+    if (confirmingReturn) {
+        request["umbrella"] = uid;
+        request["session_token"] = returnSessionToken;
+    } else {
+        request["card"] = uid;
+        request["box_has_umbrella"] = true;
+    }
     String body;
     serializeJson(request, body);
 
     HTTPClient http;
     http.setConnectTimeout(1500);
     http.setTimeout(2500);
-    if (!http.begin(client, String(SERVER_URL) + "/api/rent/card/")) {
+    if (!http.begin(client, String(SERVER_URL) + path)) {
         Serial.println("HTTP begin failed; request not sent");
         return;
     }
     http.addHeader("Content-Type", "application/json");
     http.addHeader("X-Device-Token", DEVICE_TOKEN);
-    Serial.printf("CARD: %s -> /api/rent/card/\n", uid.c_str());
+    Serial.printf("RFID %s: %s -> %s\n", confirmingReturn ? "UMBRELLA" : "PASS", uid.c_str(), path);
     // Exactly one POST. Retrying a successful-but-lost response can toggle
     // the current server from issue to return, or from return to issue.
     const int code = http.POST(body);
@@ -153,6 +176,24 @@ void rentByCard(const String& uid) {
     Serial.printf("SERVER action=%s open_door=%s sound=%d umbrella=%s\n",
                   action.c_str(), serverOpen ? "true" : "false", sound,
                   result["umbrella"] | "");
+    if (code >= 200 && code < 300 && action == "wait_return") {
+        const char* token = result["session_token"] | "";
+        const int expires = result["expires_in"] | 0;
+        if (!token[0] || expires <= 0 || expires > 120) {
+            markUncertain("return session missing or invalid");
+            return;
+        }
+        returnSessionToken = token;
+        returnStartedAt = millis();
+        returnTimeoutMs = static_cast<unsigned long>(expires) * 1000UL;
+        awaitingUmbrella = true;
+        Serial.printf("RETURN WAIT: remove pass, then scan umbrella %s within %d seconds\n",
+                      result["umbrella"] | "", expires);
+        Serial.println("Rental remains ACTIVE until the matching umbrella is confirmed");
+    } else if ((code >= 200 && code < 300 && (action == "return" || action == "take")) ||
+               result["return_session_expired"] == true) {
+        clearReturnSession();
+    }
     // Do not print the server's Cyrillic message: keep UART logs ASCII.
     if (canUnlock(code, action, serverOpen)) {
         setLock(true);
@@ -245,7 +286,7 @@ void scanCard() {
     const String uid = readUid();
     rfid.PICC_HaltA();
     rfid.PCD_StopCrypto1();
-    if (waitingForRemoval || lockOpen || needsReconciliation) return;
+    if (waitingForRemoval || (lockOpen && !awaitingUmbrella) || needsReconciliation) return;
 
     waitingForRemoval = true;
     if (uid == lastUid && millis() - lastCardAt < CARD_COOLDOWN_MS) {
@@ -259,9 +300,10 @@ void scanCard() {
 }
 
 void printStatus() {
+    Serial.printf("RETURN state=%s\n", awaitingUmbrella ? "WAIT_UMBRELLA (rental active)" : "NONE");
     if (!rfidReady) Serial.println("RFID BLOCKED: reader not responding; automatic recovery active");
     else if (needsReconciliation) Serial.println("RFID BLOCKED: check rental in DB, then send r");
-    else if (lockOpen) Serial.println("RFID WAIT: lock is open; closes automatically after 8 seconds");
+    else if (lockOpen && !awaitingUmbrella) Serial.println("RFID WAIT: lock is open; closes automatically after 8 seconds");
     else if (waitingForRemoval) Serial.println("RFID WAIT: remove card from reader");
     else Serial.println("RFID READY: waiting for next tap");
     Serial.printf("WiFi=%s RFID=%s DFPlayer=%s lock=%s wait_removal=%s reconcile=%s\n",
@@ -277,6 +319,7 @@ void handleSerial() {
         if (command == 'c') setLock(false);
         else if (command == 'r') {
             needsReconciliation = false;
+            clearReturnSession();
             initRfid(true);
             Serial.println("Operator cleared uncertainty; remove card and tap again");
         } else if (command == 'i') {
@@ -309,6 +352,7 @@ void setup() {
 }
 
 void loop() {
+    expireReturnSession();
     updateLock();
     handleSerial();
     scanCard();
