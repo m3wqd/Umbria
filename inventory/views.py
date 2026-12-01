@@ -660,6 +660,21 @@ def api_objects(request: HttpRequest) -> JsonResponse:
 #  Сушилка
 # =====================================================================
 
+@login_required
+@require_POST
+def api_dryer_stop(request: HttpRequest) -> JsonResponse:
+    if not request.user.is_staff:
+        return JsonResponse({"ok": False, "message": "staff required"}, status=403)
+    with transaction.atomic():
+        s = DryerStatus.get()
+        s = DryerStatus.objects.select_for_update().get(pk=s.pk)
+        if s.stop_request_id == s.stop_ack_id:
+            s.stop_request_id += 1
+            # Запрос оператора не является телеметрией и не обновляет last_update.
+            s.save(update_fields=["stop_request_id"])
+    return JsonResponse({"ok": True, "stop_pending": True}, status=202)
+
+
 @csrf_exempt
 @require_POST
 def api_dryer_check(request: HttpRequest) -> JsonResponse:
@@ -717,6 +732,9 @@ def api_dryer_ping(request: HttpRequest) -> JsonResponse:
         if not isinstance(uid, str):
             raise ValueError("uid must be a string")
         uid = uid.strip()
+        stop_ack_id = data.get("stop_ack_id", 0)
+        if type(stop_ack_id) is not int or stop_ack_id < 0:
+            raise ValueError("stop_ack_id must be a non-negative integer")
     except (ValueError, UnicodeDecodeError, OverflowError) as exc:
         return JsonResponse({"ok": False, "message": str(exc) or "invalid json"}, status=400)
 
@@ -728,6 +746,8 @@ def api_dryer_ping(request: HttpRequest) -> JsonResponse:
         status, _ = DryerStatus.objects.get_or_create(pk=1)
         status = DryerStatus.objects.select_for_update().get(pk=status.pk)
         status.is_active = is_drying
+        if not is_drying and stop_ack_id == status.stop_request_id:
+            status.stop_ack_id = stop_ack_id
         status.last_temp = temp
         if humidity is not None:
             status.last_humidity = humidity
@@ -744,7 +764,7 @@ def api_dryer_ping(request: HttpRequest) -> JsonResponse:
                 umbrella.last_temp = temp
                 if humidity is not None:
                     umbrella.last_humidity = humidity
-                if not is_drying:
+                if not is_drying and data.get("event") != "stopped":
                     umbrella.last_dried_at = timezone.now()
                 umbrella.save()
         if obj:
@@ -754,11 +774,14 @@ def api_dryer_ping(request: HttpRequest) -> JsonResponse:
             obj.last_temp = temp
             if humidity is not None:
                 obj.last_humidity = humidity
-            if was_drying and not is_drying:
+            if was_drying and not is_drying and data.get("event") != "stopped":
                 obj.last_dried_at = timezone.now()
             obj.save()
 
-    return JsonResponse({"ok": True})
+    payload = {"ok": True}
+    if status.stop_request_id > status.stop_ack_id:
+        payload.update(stop_requested=True, stop_request_id=status.stop_request_id)
+    return JsonResponse(payload)
 
 
 @require_GET
@@ -770,6 +793,7 @@ def api_dryer_status(request: HttpRequest) -> JsonResponse:
     return JsonResponse({
         "active": s.is_active,
         "online": online,
+        "stop_pending": s.stop_request_id > s.stop_ack_id,
         "humidity": s.last_humidity,
         "temp": s.last_temp,
         "updated": timezone.localtime(s.last_update).strftime("%H:%M:%S") if s.last_raw else None,

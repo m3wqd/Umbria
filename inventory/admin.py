@@ -47,4 +47,4 @@ class HandoutAdmin(admin.ModelAdmin):
 @admin.register(DryerStatus)
 class DryerStatusAdmin(admin.ModelAdmin):
     list_display = ("is_active", "last_humidity", "last_temp", "last_update")
-    readonly_fields = ("is_active", "last_humidity", "last_temp", "last_update", "last_raw")
+    readonly_fields = ("is_active", "last_humidity", "last_temp", "last_update", "last_raw", "stop_request_id", "stop_ack_id")

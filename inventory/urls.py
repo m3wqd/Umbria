@@ -26,6 +26,7 @@ urlpatterns = [
     path("api/objects/",        views.api_objects,           name="api_objects"),
     path("api/dryer/status/",   views.api_dryer_status,      name="api_dryer_status"),
     path("api/dryer/check/",    views.api_dryer_check,       name="api_dryer_check"),
+    path("api/dryer/stop/",     views.api_dryer_stop,        name="api_dryer_stop"),
 
     # Телеметрия Arduino: POST {"temp": 25.0, "is_drying": true, "uid": "..."}
     re_path(r"^api/dryer/?$",    views.api_dryer_ping, name="api_dryer_ping_1"),

@@ -181,6 +181,8 @@ class Handout(models.Model):
 #  Статус сушилки (singleton — одна запись на всю систему)
 # ═════════════════════════════════════════════════════════════
 class DryerStatus(models.Model):
+    stop_request_id = models.PositiveIntegerField(default=0, verbose_name="Запрос остановки")
+    stop_ack_id = models.PositiveIntegerField(default=0, verbose_name="Подтверждённая остановка")
     is_active     = models.BooleanField(default=False, verbose_name="Сушит прямо сейчас")
     last_humidity = models.FloatField(null=True, blank=True, verbose_name="Последняя влажность, %")
     last_temp     = models.FloatField(null=True, blank=True, verbose_name="Последняя температура, °C")

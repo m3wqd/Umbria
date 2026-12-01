@@ -146,3 +146,85 @@ class DryerTelemetryTests(TestCase):
         self.assertFalse(self.umbrella.needs_drying)
         self.assertFalse(self.umbrella.is_drying)
         self.assertEqual(self.umbrella.cell, self.cell)
+
+    def request_stop(self):
+        from django.contrib.auth import get_user_model
+        staff, _ = get_user_model().objects.get_or_create(username="operator", defaults={"is_staff": True})
+        self.client.force_login(staff)
+        return self.client.post(reverse("inventory:api_dryer_stop"))
+
+    def test_stop_request_waits_for_matching_device_confirmation(self):
+        self.send(uid="ABCD", temp=30, is_drying=True)
+        original_update = DryerStatus.get().last_update
+        self.assertEqual(self.request_stop().status_code, 202)
+        self.assertEqual(self.request_stop().status_code, 202)
+        s = DryerStatus.get()
+        self.assertEqual(s.stop_request_id, 1)
+        self.assertEqual(s.last_update, original_update)
+        self.assertTrue(s.is_active)
+        self.umbrella.refresh_from_db()
+        self.assertTrue(self.umbrella.is_drying)
+        status = self.client.get(reverse("inventory:api_dryer_status")).json()
+        self.assertTrue(status["stop_pending"])
+        response = self.send(uid="ABCD", temp=30, is_drying=True)
+        self.assertEqual(response.json(), {"ok": True, "stop_requested": True, "stop_request_id": 1})
+        # Подтверждение при включённой сушке или с чужим номером не снимает запрос.
+        for active, ack in [(True, 1), (False, 99), (False, 0)]:
+            self.send(uid="ABCD", temp=30, is_drying=active, stop_ack_id=ack, event="stopped")
+            self.assertEqual(DryerStatus.get().stop_ack_id, 0)
+        response = self.send(uid="ABCD", temp=29, is_drying=False, stop_ack_id=1, event="stopped")
+        self.assertEqual(response.json(), {"ok": True})
+        self.assertEqual(DryerStatus.get().stop_ack_id, 1)
+        self.assertFalse(DryerStatus.get().is_active)
+        self.assertFalse(self.client.get(reverse("inventory:api_dryer_status")).json()["stop_pending"])
+        self.umbrella.refresh_from_db()
+        self.assertIsNone(self.umbrella.last_dried_at)
+
+    def test_stop_request_is_preserved_when_device_offline(self):
+        self.send(temp=30, is_drying=True)
+        old = timezone.now() - timedelta(minutes=2)
+        DryerStatus.objects.update(last_update=old)
+        self.request_stop()
+        status = self.client.get(reverse("inventory:api_dryer_status")).json()
+        self.assertFalse(status["online"])
+        self.assertTrue(status["active"])
+        self.assertTrue(status["stop_pending"])
+        self.assertTrue(self.send(temp=30, is_drying=True).json()["stop_requested"])
+
+    def test_previous_confirmation_cannot_clear_a_new_stop_request(self):
+        self.request_stop()
+        self.send(temp=30, is_drying=False, stop_ack_id=1)
+        self.request_stop()
+        response = self.send(temp=30, is_drying=False, stop_ack_id=1)
+        self.assertEqual(response.json()["stop_request_id"], 2)
+        self.assertEqual(DryerStatus.get().stop_ack_id, 1)
+
+    def test_only_staff_can_request_stop_and_csrf_is_required(self):
+        from django.contrib.auth import get_user_model
+        from django.test import Client
+        url = reverse("inventory:api_dryer_stop")
+        self.assertEqual(self.client.post(url).status_code, 302)
+        user = get_user_model().objects.create_user(username="regular")
+        self.client.force_login(user)
+        self.assertEqual(self.client.post(url).status_code, 403)
+        user.is_staff = True
+        user.save()
+        secure_client = Client(enforce_csrf_checks=True)
+        secure_client.force_login(user)
+        self.assertEqual(secure_client.post(url).status_code, 403)
+        self.assertEqual(self.client.get(url).status_code, 405)
+        self.assertFalse(DryerStatus.objects.exists())
+        # CSRF-токен из формы панели позволяет отправить запрос.
+        panel = secure_client.get(reverse("inventory:panel"))
+        self.assertEqual(panel.status_code, 200)
+        self.assertContains(panel, 'id="dryer-stop-form"')
+        self.assertEqual(secure_client.post(
+            url, HTTP_X_CSRFTOKEN=secure_client.cookies["csrftoken"].value,
+        ).status_code, 202)
+
+    def test_local_stop_does_not_mark_umbrella_as_successfully_dried(self):
+        self.send(uid="ABCD", temp=30, is_drying=True)
+        self.send(uid="ABCD", temp=30, is_drying=False, event="stopped")
+        self.umbrella.refresh_from_db()
+        self.assertFalse(self.umbrella.is_drying)
+        self.assertIsNone(self.umbrella.last_dried_at)

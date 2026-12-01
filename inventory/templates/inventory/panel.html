@@ -416,6 +416,11 @@
                 <div class="panel-label">Сушилка</div>
                 <div class="dryer-title">Ожидание</div>
                 <div class="dryer-meta">данные обновляются автоматически</div>
+                <form id="dryer-stop-form" action="{% url 'inventory:api_dryer_stop' %}" method="post">
+                    {% csrf_token %}
+                    <button id="dryer-stop-button" type="submit" class="btn-done">Остановить сушку</button>
+                </form>
+                <div id="dryer-stop-message" role="status" aria-live="polite"></div>
             </div>
             <div class="panel stat-out">
                 <div class="panel-label">На руках</div>
@@ -591,6 +596,27 @@
         const emptyActive = '<tr class="empty"><td colspan="5">Нет активных выдач</td></tr>';
         const emptyObjects = '<tr class="empty"><td colspan="7">Зонты не добавлены</td></tr>';
 
+        document.getElementById("dryer-stop-form").addEventListener("submit", async event => {
+            event.preventDefault();
+            const form = event.currentTarget;
+            const button = document.getElementById("dryer-stop-button");
+            const message = document.getElementById("dryer-stop-message");
+            button.disabled = true;
+            try {
+                const response = await fetch(form.action, {
+                    method: "POST",
+                    body: new FormData(form),
+                    headers: {"Accept": "application/json"},
+                });
+                if (!response.ok || response.redirected) throw new Error("Не удалось отправить запрос остановки");
+                message.textContent = "Ожидаем подтверждения остановки от Arduino";
+                await updateDryer();
+            } catch (error) {
+                message.textContent = error.message;
+                button.disabled = false;
+            }
+        });
+
         async function updateDryer() {
             try {
                 const r = await fetch("/api/dryer/status/");
@@ -598,6 +624,10 @@
                 const box = document.getElementById("dryer-box");
                 const title = box.querySelector(".dryer-title");
                 const meta = box.querySelector(".dryer-meta");
+                document.getElementById("dryer-stop-button").disabled = d.stop_pending;
+                document.getElementById("dryer-stop-message").textContent = d.stop_pending
+                    ? (d.online ? "Ожидаем подтверждения остановки от Arduino" : "Остановка ожидает связи с Arduino")
+                    : "";
 
                 if (!d.online) {
                     box.classList.remove("is-active");

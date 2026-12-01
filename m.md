@@ -11,7 +11,7 @@
  *   1. Читает RFID и сверяет UID с базой на сервере до запуска.
  *   2. Сама запускает и останавливает ТЭН и кулер.
  *   3. Сушит до 40% влажности с контролем температуры и таймаута.
- *   4. Передаёт серверу температуру и is_drying; команды не запрашивает.
+ *   4. Передаёт температуру и is_drying; принимает ручной запрос остановки.
  *
  *   КОМАНДЫ ЧЕРЕЗ SERIAL (115200):
  *     s  = ручной старт сушки
@@ -84,6 +84,7 @@ const float MAX_TEMP     = 45.0;      // °C → защита от перегр�
 const unsigned long DRYING_TIMEOUT       = 30UL * 60UL * 1000UL;  // 30 минут макс
 const unsigned long COOLDOWN_SECONDS     = 60;                     // остывание после сушки
 const unsigned long SENSOR_READ_INTERVAL = 2000;                   // чтение DHT11
+const unsigned long CONTROL_POLL_INTERVAL = 2000;                 // получение запроса остановки при сушке
 const unsigned long STATUS_SEND_INTERVAL = 15000;                  // отправка статуса
 
 // ╔═══════════════════════════════════════════════════════╗
@@ -99,6 +100,8 @@ float   temp = 0;
 float   humidity = 0;
 
 bool    isDrying = false;
+bool    wasInterrupted = false;
+unsigned long stopAckID = 0;
 bool    umbrellaVerified = false;
 bool    isCooling = false;
 bool    sensorValid = false;
@@ -195,7 +198,7 @@ void loop() {
     }
 
     // Периодический статус
-    if (millis() - lastStatusSend >= STATUS_SEND_INTERVAL) {
+    if (millis() - lastStatusSend >= (isDrying ? CONTROL_POLL_INTERVAL : STATUS_SEND_INTERVAL)) {
         sendStatus();
         lastStatusSend = millis();
     }
@@ -304,6 +307,7 @@ void checkRFID() {
 // ═══════════════════════════════════════════════════════════
 void startDrying() {
     if (!sensorValid || !umbrellaVerified || currentUmbrellaID.length() == 0) return;
+    wasInterrupted = false;
     isDrying = true;
     dryingStartTime = millis();
     lastReportedTime = 0;
@@ -384,6 +388,15 @@ void stopDrying(bool success) {
     }
 }
 
+void interruptDrying() {
+    // Отключаем оба реле до любых сетевых запросов.
+    String stoppedUID = currentUmbrellaID;
+    wasInterrupted = true;
+    finishDrying();
+    // Та же метка не должна сразу повторно запускать остановленный цикл.
+    lastRfidUID = stoppedUID;
+}
+
 void finishDrying() {
     digitalWrite(RELAY_HEATER, LOW);
     digitalWrite(RELAY_FAN, LOW);
@@ -410,7 +423,7 @@ bool verifyUmbrella(const String& uid) {
            result["registered"].is<bool>() && result["registered"].as<bool>();
 }
 
-// Сервер получает только телеметрию; его ответ не управляет реле.
+// Arduino передаёт телеметрию и принимает только ручной запрос остановки.
 void sendStatus() {
     if (!hasSensorReading) return;
     StaticJsonDocument<256> doc;
@@ -418,9 +431,20 @@ void sendStatus() {
     doc["temp"] = temp;
     doc["humidity"] = humidity;
     doc["is_drying"] = isDrying;
+    doc["stop_ack_id"] = stopAckID;
+    if (wasInterrupted) doc["event"] = "stopped";
     String body;
     serializeJson(doc, body);
-    sendToServer(body, true, DRYER_URL);
+    String response = sendToServer(body, true, DRYER_URL);
+    StaticJsonDocument<256> result;
+    if (deserializeJson(result, response)) return;
+    if (result["ok"] != true || result["stop_requested"] != true ||
+        !result["stop_request_id"].is<unsigned long>()) return;
+    unsigned long requestID = result["stop_request_id"].as<unsigned long>();
+    if (requestID == 0 || requestID == stopAckID) return;
+    stopAckID = requestID;
+    // finishDrying отправит подтверждение с is_drying=false и stop_ack_id.
+    interruptDrying();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -481,7 +505,7 @@ void handleSerialCommands() {
         case 'x':
             Serial.println("\n🔧 РУЧНАЯ ОСТАНОВКА");
             if (isDrying) {
-                stopDrying(true);
+                interruptDrying();
             } else {
                 Serial.println("   Сушка не активна");
             }
